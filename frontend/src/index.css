@@ -1,0 +1,558 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+@import "prismjs/themes/prism-tomorrow.min.css";
+
+/* ==========================================================================
+   Design System Tokens - App Notes Academic Study Platform (Phase 11B)
+   ========================================================================== */
+
+:root {
+  /* Brand & Core Palette */
+  --color-primary: #4338ca;         /* Indigo 700 */
+  --color-primary-hover: #3730a3;   /* Indigo 800 */
+  --color-primary-active: #312e81;  /* Indigo 900 */
+  --color-brand-surface: #eef2ff;   /* Indigo 50 */
+  --color-brand-border: #c7d2fe;    /* Indigo 200 */
+
+  /* Neutral & Canvas Palette */
+  --color-canvas: #f8fafc;          /* Slate 50 */
+  --color-card: #ffffff;            /* Pure White */
+  --color-card-subtle: #f1f5f9;     /* Slate 100 */
+  --color-border: #e2e8f0;          /* Slate 200 */
+  --color-border-subtle: #f1f5f9;   /* Slate 100 */
+  --color-border-strong: #cbd5e1;   /* Slate 300 */
+
+  /* Typography Colors */
+  --color-text-main: #0f172a;       /* Slate 900 */
+  --color-text-secondary: #475569;  /* Slate 600 */
+  --color-text-muted: #94a3b8;      /* Slate 400 */
+  --color-text-inverse: #ffffff;    /* White */
+
+  /* Specialized Academic Surfaces */
+  --color-math-surface: #fffbeb;    /* Amber 50 */
+  --color-math-border: #fef3c7;     /* Amber 100 */
+  --color-visual-surface: #faf5ff;  /* Purple 50 */
+  --color-visual-border: #f3e8ff;   /* Purple 100 */
+  --color-code-surface: #0f172a;    /* Slate 900 */
+
+  /* Semantic Feedback */
+  --color-success: #059669;         /* Emerald 600 */
+  --color-success-surface: #ecfdf5; /* Emerald 50 */
+  --color-success-border: #a7f3d0;  /* Emerald 200 */
+  --color-warning: #d97706;         /* Amber 600 */
+  --color-warning-surface: #fffbeb; /* Amber 50 */
+  --color-warning-border: #fde68a;  /* Amber 200 */
+  --color-danger: #dc2626;          /* Red 600 */
+  --color-danger-surface: #fef2f2;  /* Red 50 */
+  --color-danger-border: #fecaca;   /* Red 200 */
+  --color-info: #0284c7;            /* Sky 600 */
+  --color-info-surface: #f0f9ff;    /* Sky 50 */
+  --color-info-border: #bae6fd;     /* Sky 200 */
+
+  /* Geometry & Shape Tokens */
+  --radius-card: 12px;
+  --radius-btn: 8px;
+  --radius-input: 8px;
+  --radius-badge: 9999px;
+  --border-width: 1px;
+
+  /* Elevation Shadows */
+  --shadow-sm: 0 1px 2px 0 rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 4px 6px -1px rgba(15, 23, 42, 0.07), 0 2px 4px -2px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 10px 15px -3px rgba(15, 23, 42, 0.08), 0 4px 6px -4px rgba(15, 23, 42, 0.03);
+
+  /* Typography Families */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+}
+
+/* ==========================================================================
+   Global Base Styles
+   ========================================================================== */
+
+html {
+  font-family: var(--font-sans);
+  background-color: var(--color-canvas);
+  color: var(--color-text-main);
+  scroll-behavior: smooth;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background-color: var(--color-canvas);
+  color: var(--color-text-main);
+  overflow-x: hidden;
+}
+
+/* ==========================================================================
+   Custom Scrollbar
+   ========================================================================== */
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* Firefox scrollbar */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+/* ==========================================================================
+   Print Stylesheet - Multi-Page Academic Note Printing
+   Fixes single-page clipping, unblocks scroll-containers, and enables
+   natural multi-page pagination for study notes.
+   ========================================================================== */
+
+@page {
+  size: A4 portrait;
+  margin: 15mm 15mm 15mm 15mm;
+}
+
+@media print {
+  /* 1. Global Reset & Root Container Unlocking */
+  html,
+  body,
+  #root {
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    overflow-x: visible !important;
+    overflow-y: visible !important;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+    font-size: 11pt !important;
+    line-height: 1.6 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* 2. Unset layout shell, overflow bounds and fixed heights */
+  .min-h-screen,
+  .h-screen,
+  .h-full,
+  .overflow-hidden,
+  .overflow-y-auto,
+  .overflow-x-auto,
+  main,
+  [data-app-shell],
+  .app-shell-workspace,
+  #note-content-area,
+  .academic-reading-surface,
+  .study-notes-container,
+  .read-note-container,
+  article {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    overflow-x: visible !important;
+    overflow-y: visible !important;
+    display: block !important;
+    position: static !important;
+    float: none !important;
+    transform: none !important;
+    box-shadow: none !important;
+  }
+
+  /* 3. Hide Unnecessary UI Elements */
+  aside,
+  [role="complementary"],
+  [aria-label="Mobile navigation"],
+  header:not(.document-header),
+  nav:not(.print-nav),
+  .reading-toolbar,
+  [data-reading-toolbar],
+  .no-print,
+  [data-no-print],
+  button:not(.print-keep),
+  a[href^="#"],
+  .breadcrumb,
+  [aria-label="Breadcrumb"] {
+    display: none !important;
+  }
+
+  /* 4. Canvas & Paper Layout */
+  .academic-reading-surface,
+  .study-notes-container,
+  .read-note-container,
+  article {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    background: transparent !important;
+  }
+
+  /* Ensure content area is fully visible in print even if collapsed on screen */
+  #note-content-area {
+    opacity: 1 !important;
+    max-height: none !important;
+    pointer-events: auto !important;
+    padding-top: 0 !important;
+  }
+
+  /* 5. Typography & Headings Page Break Control */
+  h1, h2, h3, h4, h5, h6,
+  .heading-wrapper {
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    color: #0f172a !important;
+  }
+
+  h1 {
+    font-size: 20pt !important;
+    line-height: 1.25 !important;
+    margin-top: 0 !important;
+    margin-bottom: 12pt !important;
+    padding-bottom: 6pt !important;
+    border-bottom: 1.5pt solid #cbd5e1 !important;
+  }
+
+  h2 {
+    font-size: 15pt !important;
+    line-height: 1.3 !important;
+    margin-top: 18pt !important;
+    margin-bottom: 8pt !important;
+    padding-bottom: 4pt !important;
+    border-bottom: 1pt solid #e2e8f0 !important;
+  }
+
+  h3 {
+    font-size: 13pt !important;
+    line-height: 1.35 !important;
+    margin-top: 14pt !important;
+    margin-bottom: 6pt !important;
+  }
+
+  h4 {
+    font-size: 11pt !important;
+    margin-top: 10pt !important;
+    margin-bottom: 4pt !important;
+  }
+
+  p, li {
+    font-size: 11pt !important;
+    line-height: 1.6 !important;
+    color: #1e293b !important;
+    orphans: 3 !important;
+    widows: 3 !important;
+  }
+
+  /* 6. Discrete Cards Protection (Prevent Awkward Half-Splits) */
+  .formula-card,
+  .katex-display,
+  .lecture-visual-card,
+  .mermaid-diagram-card,
+  figure,
+  img,
+  svg {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  /* 7. Code Blocks & Expected Output Continuation */
+  .code-block-card,
+  .code-block-container,
+  pre {
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+    overflow: visible !important;
+    white-space: pre-wrap !important;
+    word-break: normal !important;
+    overflow-wrap: break-word !important;
+    background: #0f172a !important;
+    color: #f8fafc !important;
+    border-radius: 6pt !important;
+    border: 1pt solid #334155 !important;
+  }
+
+  pre code {
+    white-space: pre-wrap !important;
+    word-break: normal !important;
+    overflow-wrap: break-word !important;
+    tab-size: 4 !important;
+    font-size: 8.5pt !important;
+    line-height: 1.4 !important;
+  }
+
+  .table-card-container td code,
+  .table-card-container td .inline-math {
+    white-space: nowrap !important;
+  }
+
+  /* 8. Tables Continuation Across Multiple Pages */
+  .table-card-container,
+  table {
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+    width: 100% !important;
+    border-collapse: collapse !important;
+    margin: 12pt 0 !important;
+  }
+
+  thead {
+    display: table-header-group !important; /* Repeats table header at top of each printed page */
+  }
+
+  tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  th, td {
+    padding: 6pt 8pt !important;
+    border: 0.5pt solid #cbd5e1 !important;
+    font-size: 9.5pt !important;
+    line-height: 1.4 !important;
+  }
+
+  th {
+    background-color: #f1f5f9 !important;
+    color: #0f172a !important;
+    font-weight: 700 !important;
+  }
+
+  /* 9. Visual Images & Mathematical Formulas */
+  .lecture-visual-card {
+    border: 1pt solid #cbd5e1 !important;
+    box-shadow: none !important;
+    margin: 14pt 0 !important;
+    background: #ffffff !important;
+  }
+
+  .lecture-visual-card img {
+    max-height: 180mm !important;
+    object-fit: contain !important;
+  }
+
+  .katex {
+    font-size: 1.05em !important;
+  }
+
+  .formula-card {
+    background: #fffbeb !important;
+    border: 1pt solid #fde68a !important;
+    padding: 10pt !important;
+    margin: 12pt 0 !important;
+  }
+
+  /* 10. Mermaid Diagram Cards & High-Contrast Print Rendering */
+  .mermaid-diagram-card {
+    background: #ffffff !important;
+    border: 1.5pt solid #cbd5e1 !important;
+    border-radius: 8pt !important;
+    box-shadow: none !important;
+    margin: 14pt 0 !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    overflow: visible !important;
+  }
+
+  .mermaid-diagram-card > div:first-child {
+    background: #f8fafc !important;
+    border-bottom: 1pt solid #cbd5e1 !important;
+    color: #0f172a !important;
+    padding: 6pt 10pt !important;
+  }
+
+  .mermaid-diagram-card > div:first-child span,
+  .mermaid-diagram-card > div:first-child svg {
+    color: #0f172a !important;
+    fill: none !important;
+  }
+
+  .mermaid-diagram-card > div:nth-child(2) {
+    background: #ffffff !important;
+    padding: 12pt 8pt !important;
+    min-height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* Hide interactive / non-printable controls inside diagram cards */
+  .mermaid-diagram-card button,
+  .mermaid-diagram-card .animate-pulse {
+    display: none !important;
+  }
+
+  /* SVG & Flowchart Sizing and Proportion Preservation */
+  .mermaid-diagram-card svg {
+    display: block !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: 215mm !important;
+    margin: 0 auto !important;
+    background: transparent !important;
+    overflow: visible !important;
+    object-fit: contain !important;
+  }
+
+  /* High-Contrast SVG Text, Labels and Spans */
+  .mermaid-diagram-card svg text,
+  .mermaid-diagram-card svg tspan,
+  .mermaid-diagram-card svg .label,
+  .mermaid-diagram-card svg .label text,
+  .mermaid-diagram-card svg .label tspan,
+  .mermaid-diagram-card svg .nodeLabel,
+  .mermaid-diagram-card svg span,
+  .mermaid-diagram-card svg p,
+  .mermaid-diagram-card svg div {
+    fill: #0f172a !important;
+    color: #0f172a !important;
+    stroke: none !important;
+    font-weight: 700 !important;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif !important;
+    font-size: 10.5pt !important;
+    text-shadow: none !important;
+    opacity: 1 !important;
+  }
+
+  /* Crisp High-Contrast Node Shapes (Pure White Fill + Strong Slate Borders) */
+  .mermaid-diagram-card svg .node rect,
+  .mermaid-diagram-card svg .node circle,
+  .mermaid-diagram-card svg .node ellipse,
+  .mermaid-diagram-card svg .node polygon,
+  .mermaid-diagram-card svg .node path:not(.path):not(.arrowMarkerPath) {
+    fill: #ffffff !important;
+    stroke: #0f172a !important;
+    stroke-width: 1.5pt !important;
+    opacity: 1 !important;
+  }
+
+  /* Subgraphs / Clusters */
+  .mermaid-diagram-card svg .cluster rect {
+    fill: #f8fafc !important;
+    stroke: #64748b !important;
+    stroke-width: 1.2pt !important;
+    stroke-dasharray: 4, 3 !important;
+    opacity: 1 !important;
+  }
+
+  .mermaid-diagram-card svg .cluster-label text,
+  .mermaid-diagram-card svg .cluster-label span,
+  .mermaid-diagram-card svg .cluster-title {
+    fill: #0f172a !important;
+    color: #0f172a !important;
+    font-weight: 800 !important;
+    font-size: 11.5pt !important;
+    text-transform: uppercase !important;
+    letter-spacing: 0.05em !important;
+  }
+
+  /* High-Contrast Edge Connectors & Arrowheads */
+  .mermaid-diagram-card svg .edgePath .path,
+  .mermaid-diagram-card svg .flowchart-link,
+  .mermaid-diagram-card svg path.path {
+    stroke: #0f172a !important;
+    stroke-width: 1.5pt !important;
+    fill: none !important;
+    opacity: 1 !important;
+  }
+
+  /* Distinct Dotted/Dashed Styling for BFS Cross Edges & DFS Back Edges */
+  .mermaid-diagram-card svg path.edge-pattern-dotted,
+  .mermaid-diagram-card svg path.edge-pattern-dashed,
+  .mermaid-diagram-card svg .edge-pattern-dotted path,
+  .mermaid-diagram-card svg .edge-pattern-dashed path,
+  .mermaid-diagram-card svg path[stroke-dasharray] {
+    stroke: #4338ca !important;
+    stroke-width: 1.75pt !important;
+    stroke-dasharray: 6, 4 !important;
+  }
+
+  .mermaid-diagram-card svg marker path,
+  .mermaid-diagram-card svg .arrowheadPath,
+  .mermaid-diagram-card svg marker[id*="arrow"] path {
+    fill: #0f172a !important;
+    stroke: #0f172a !important;
+    opacity: 1 !important;
+  }
+
+  /* Edge Labels (Decision Branches "Yes"/"No", Cross Edges, Back Edges) */
+  .mermaid-diagram-card svg .edgeLabel,
+  .mermaid-diagram-card svg .edgeLabel .labelBkg,
+  .mermaid-diagram-card svg .labelBkg {
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  .mermaid-diagram-card svg .edgeLabel rect,
+  .mermaid-diagram-card svg .edgeLabel rect.background {
+    fill: #ffffff !important;
+    stroke: #cbd5e1 !important;
+    stroke-width: 0.5pt !important;
+    opacity: 1 !important;
+  }
+
+  .mermaid-diagram-card svg .edgeLabel text,
+  .mermaid-diagram-card svg .edgeLabel tspan,
+  .mermaid-diagram-card svg .edgeLabel span,
+  .mermaid-diagram-card svg .edgeLabel div,
+  .mermaid-diagram-card svg .edgeLabel p {
+    fill: #0f172a !important;
+    color: #0f172a !important;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    font-weight: 700 !important;
+    font-size: 9.5pt !important;
+  }
+
+  /* Clean Diagram Fallback Code Preview in Print */
+  .mermaid-diagram-card pre {
+    background: #f8fafc !important;
+    color: #0f172a !important;
+    border: 1pt solid #cbd5e1 !important;
+    border-radius: 6pt !important;
+    padding: 8pt !important;
+    font-size: 9pt !important;
+    white-space: pre-wrap !important;
+  }
+
+  /* 11. Document Header in Print */
+  .document-header {
+    margin-bottom: 16pt !important;
+    padding-bottom: 10pt !important;
+    border-bottom: 1.5pt solid #cbd5e1 !important;
+  }
+}
+
+/* Screen helpers for Study Notes Viewer diagrams & dry-run tables */
+@media screen {
+  .table-card-container td code,
+  .table-card-container td .inline-math {
+    white-space: nowrap;
+  }
+
+  .mermaid-diagram-card svg path.edge-pattern-dotted,
+  .mermaid-diagram-card svg path.edge-pattern-dashed,
+  .mermaid-diagram-card svg .edge-pattern-dotted path,
+  .mermaid-diagram-card svg .edge-pattern-dashed path {
+    stroke: #fbbf24 !important;
+    stroke-dasharray: 6, 4 !important;
+  }
+}

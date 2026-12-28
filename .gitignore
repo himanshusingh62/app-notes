@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+!.env.example
+dist/
+build/
+coverage/
+*.log
+.DS_Store
+scratch/
+
+frontend/public/test-render.html
+linkedin-assets/
