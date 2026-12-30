@@ -258,8 +258,115 @@ const ALL_GEMINI_MODELS = [PRIMARY_GEMINI_MODEL, ...BACKUP_GEMINI_MODELS]
 const OLLAMA_MODEL = 'gemma3:1b'
 const OLLAMA_URL = 'http://127.0.0.1:11434/api/generate'
 
-// In-memory set to track daily quota exhausted models across requests
-const dailyExhaustedModels = new Set()
+const DEFAULT_GEMINI_CHUNK_TIMEOUT_MS = Math.max(15000, Number(process.env.GEMINI_CHUNK_TIMEOUT_MS) || 90000)
+const DEFAULT_GEMINI_SYNTHESIS_TIMEOUT_MS = Math.max(15000, Number(process.env.GEMINI_SYNTHESIS_TIMEOUT_MS) || 110000)
+const DEFAULT_DAILY_COOLDOWN_MS = Math.max(60000, Number(process.env.GEMINI_DAILY_COOLDOWN_MS) || 3600000)
+const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000
+
+// Timestamp-based model cooldown registry (replaces permanent in-memory Set blacklisting)
+const modelCooldownMap = new Map()
+
+function getDefaultDailyCooldownMs() {
+  const envVal = Number(process.env.GEMINI_DAILY_COOLDOWN_MS)
+  if (Number.isFinite(envVal) && envVal > 0) {
+    return Math.max(60000, envVal)
+  }
+  return DEFAULT_DAILY_COOLDOWN_MS
+}
+
+function sanitizeDiagnosticMessage(msg) {
+  return String(msg || '')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_API_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9\-_.]+/gi, 'Bearer [REDACTED]')
+    .replace(/([?&])key=[^&\s,;}"']+/gi, '$1key=[REDACTED_KEY]')
+    .replace(/(?<![?&])\b(?:api[_-]?key|key)\s*=\s*(?!\[REDACTED)[^\s,;&}"']+/gi, '[REDACTED_CREDENTIAL]')
+    .replace(/\b(?:api[_-]?key|token|secret)\s*[:=]\s*(?!\[REDACTED)[^\s,;}"']+/gi, '[REDACTED_CREDENTIAL]')
+    .slice(0, 400)
+}
+
+function getModelCooldownState(modelName, now = Date.now()) {
+  if (!modelName) return null
+  const entry = modelCooldownMap.get(modelName)
+  if (!entry) return null
+  if (now >= entry.exhaustedUntilMs) {
+    modelCooldownMap.delete(modelName)
+    console.log(`[Gemini Cooldown] Cooldown expired for ${modelName}; model reactivated.`)
+    return null
+  }
+  return {
+    ...entry,
+    remainingMs: entry.exhaustedUntilMs - now
+  }
+}
+
+function setModelCooldown(modelName, {
+  retryDelayMs = null,
+  type = 'DAILY_QUOTA_EXHAUSTED',
+  reason = 'Quota limit reached',
+  httpStatus = 429,
+  now = Date.now()
+} = {}) {
+  if (!modelName) return null
+  const parsedDelay = (retryDelayMs === null || retryDelayMs === undefined || retryDelayMs === '')
+    ? NaN
+    : Number(retryDelayMs)
+  let cooldownMs
+  if (type === 'DAILY_QUOTA_EXHAUSTED') {
+    cooldownMs = Number.isFinite(parsedDelay) && parsedDelay > 0
+      ? Math.min(Math.max(parsedDelay, 60000), MAX_COOLDOWN_MS)
+      : getDefaultDailyCooldownMs()
+  } else {
+    cooldownMs = Number.isFinite(parsedDelay) && parsedDelay > 0
+      ? Math.min(Math.max(parsedDelay, 5000), 120000)
+      : 15000
+  }
+
+  let exhaustedUntilMs = now + cooldownMs
+  const existing = getModelCooldownState(modelName, now)
+  if (existing && Number.isFinite(existing.exhaustedUntilMs) && existing.exhaustedUntilMs > exhaustedUntilMs) {
+    exhaustedUntilMs = existing.exhaustedUntilMs
+  }
+  const effectiveCooldownMs = Math.max(0, exhaustedUntilMs - now)
+
+  const entry = {
+    model: modelName,
+    type: existing && existing.type === 'DAILY_QUOTA_EXHAUSTED' ? 'DAILY_QUOTA_EXHAUSTED' : type,
+    httpStatus: Number(httpStatus) || 429,
+    reason: sanitizeDiagnosticMessage(reason),
+    setAtMs: now,
+    cooldownMs: effectiveCooldownMs,
+    exhaustedUntilMs,
+    exhaustedUntilIso: new Date(exhaustedUntilMs).toISOString()
+  }
+  modelCooldownMap.set(modelName, entry)
+  return entry
+}
+
+function clearModelCooldown(modelName) {
+  return modelCooldownMap.delete(modelName)
+}
+
+function clearAllModelCooldowns() {
+  modelCooldownMap.clear()
+}
+
+// Backward-compatible cooldown view so existing tests/callers inspecting dailyExhaustedModels continue working
+const dailyExhaustedModels = {
+  has: (modelName) => Boolean(getModelCooldownState(modelName)),
+  add: (modelName) => {
+    setModelCooldown(modelName, { type: 'DAILY_QUOTA_EXHAUSTED', reason: 'Marked daily quota exhausted' })
+    return dailyExhaustedModels
+  },
+  delete: (modelName) => modelCooldownMap.delete(modelName),
+  clear: () => modelCooldownMap.clear(),
+  get size() {
+    let active = 0
+    for (const key of [...modelCooldownMap.keys()]) {
+      if (getModelCooldownState(key)) active++
+    }
+    return active
+  }
+}
 
 // In-flight active jobs registry for duplicate job protection and safe concurrency
 const activeJobs = new Map()
@@ -731,40 +838,85 @@ app.post('/api/youtube/transcript', async (req, res) => {
 
 // ----------------------------------------------------
 // AI MODEL EXECUTORS & ROBUST FAILOVER PIPELINE
-// Priority: Gemini 3.8 Flash -> Gemini 3.5 Flash Lite -> Gemini 3.1 Flash Lite -> Ollama gemma3:1b
+// Priority: Gemini 3.8 Flash -> Gemini 3.5 Flash -> Gemini 3.5 Flash Lite -> Gemini 3.1 Flash Lite -> Ollama gemma3:1b
 // ----------------------------------------------------
 
 /**
  * Call a specific Gemini model with:
- * - Immediate bail if model is recorded as daily quota exhausted
- * - Controlled exponential backoff on 503 (service high demand)
- * - Metadata-driven wait on temporary 429 rate limit
- * - Strict timeout (45s)
- * - Safe error classification
+ * - Timestamped cooldown gating (never permanently locks out models across resets)
+ * - Real AbortController cancellation passed to @google/genai config.abortSignal + httpOptions.timeout
+ * - Configurable timeout per stage (90s chunks / 110s synthesis default) + 1 controlled timeout retry
+ * - Exponential backoff + jitter on HTTP 503 UNAVAILABLE without wasting scarce Free Tier quota
+ * - Controlled RPM 429 wait (respecting Google retryDelay when short)
+ * - Zero retries on permanent errors (400/401/403/404) or daily quota exhaustion
  */
-async function callGeminiModelWithBackoff(modelName, prompt, onRetry = null) {
-  if (dailyExhaustedModels.has(modelName)) {
-    console.warn(`[Gemini] Skipping ${modelName}: marked as daily quota exhausted.`)
+async function callGeminiModelWithBackoff(modelName, prompt, onRetry = null, options = {}) {
+  const activeCooldown = getModelCooldownState(modelName)
+  if (activeCooldown) {
+    console.warn(`[Gemini] Skipping ${modelName}: in ${activeCooldown.type} cooldown until ${activeCooldown.exhaustedUntilIso}.`)
     throw {
       model: modelName,
-      isDailyExhausted: true,
-      message: `Model ${modelName} is marked daily quota exhausted.`
+      type: activeCooldown.type,
+      httpStatus: activeCooldown.httpStatus || 429,
+      isDailyExhausted: activeCooldown.type === 'DAILY_QUOTA_EXHAUSTED',
+      cooldownUntil: activeCooldown.exhaustedUntilIso,
+      attempts: 0,
+      message: `Model ${modelName} is in cooldown until ${activeCooldown.exhaustedUntilIso}.`
     }
   }
 
-  const maxRetries = 2 // 1 initial attempt + up to 2 retries on 503 or retryable 429
+  const effectiveTimeoutMs = Math.max(20, Number(options.timeoutMs) || DEFAULT_GEMINI_CHUNK_TIMEOUT_MS)
+  const max503Retries = options.max503Retries !== undefined ? Number(options.max503Retries) : 2
+  const maxTimeoutRetries = options.maxTimeoutRetries !== undefined ? Number(options.maxTimeoutRetries) : 1
+  const maxRpmRetries = options.maxRpmRetries !== undefined ? Number(options.maxRpmRetries) : 1
+  const maxTotalRetries = options.maxTotalRetries !== undefined ? Number(options.maxTotalRetries) : 2
+  const base503DelayMs = options.base503DelayMs !== undefined ? Number(options.base503DelayMs) : 3000
+  const jitterMaxMs = options.jitterMaxMs !== undefined ? Number(options.jitterMaxMs) : 750
+  const timeoutRetryDelayMs = options.timeoutRetryDelayMs !== undefined ? Number(options.timeoutRetryDelayMs) : 1500
+  const maxRpmWaitMs = options.maxRpmWaitMs !== undefined ? Number(options.maxRpmWaitMs) : 20000
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  let totalRetriesUsed = 0
+  let unavailableRetriesUsed = 0
+  let timeoutRetriesUsed = 0
+  let rpmRetriesUsed = 0
+  let attemptCount = 0
+  const attemptHistory = []
+
+  while (true) {
+    attemptCount++
+    const abortController = new AbortController()
+    let timeoutHandle = null
+    let didTimeOut = false
+
     try {
-      console.log(`[Gemini] Calling model ${modelName} (attempt ${attempt + 1}/${maxRetries + 1})...`)
+      console.log(`[Gemini] Calling model ${modelName} (attempt ${attemptCount}, timeout ${effectiveTimeoutMs}ms)...`)
 
       const timeoutPromise = new Promise((_, reject) => {
-        setTimeout(() => reject(new Error(`Gemini (${modelName}) request timed out after 45s`)), 45000)
+        timeoutHandle = setTimeout(() => {
+          didTimeOut = true
+          const timeoutErr = new Error(`Gemini (${modelName}) request timed out after ${Math.round(effectiveTimeoutMs / 1000)}s`)
+          timeoutErr.name = 'AbortError'
+          timeoutErr.isTimeout = true
+          abortController.abort(timeoutErr)
+          reject(timeoutErr)
+        }, effectiveTimeoutMs)
       })
+
+      const rawContents = (typeof prompt === 'object' && prompt !== null && prompt.contents) ? prompt.contents : prompt
+      const baseConfig = (typeof prompt === 'object' && prompt !== null && prompt.config) ? prompt.config : {}
+      const requestConfig = {
+        ...baseConfig,
+        abortSignal: abortController.signal,
+        httpOptions: {
+          ...(baseConfig.httpOptions || {}),
+          timeout: effectiveTimeoutMs
+        }
+      }
 
       const generatePromise = ai.models.generateContent({
         model: modelName,
-        contents: (typeof prompt === 'object' && prompt !== null && prompt.contents) ? prompt.contents : prompt
+        contents: rawContents,
+        config: requestConfig
       })
 
       const response = await Promise.race([generatePromise, timeoutPromise])
@@ -773,66 +925,172 @@ async function callGeminiModelWithBackoff(modelName, prompt, onRetry = null) {
         throw new Error(`Gemini (${modelName}) returned an empty response.`)
       }
 
-      return response.text
+      attemptHistory.push({
+        attempt: attemptCount,
+        model: modelName,
+        httpStatus: 200,
+        errorType: null,
+        message: null
+      })
 
+      if (Array.isArray(options.diagnosticsTrace)) {
+        options.diagnosticsTrace.push(attemptHistory[attemptHistory.length - 1])
+      }
+
+      return response.text
     } catch (error) {
-      console.error(`[Gemini] Model ${modelName} attempt ${attempt + 1} error:`, error.message)
+      if (didTimeOut && !error?.isTimeout) {
+        error.isTimeout = true
+      }
 
       const classified = chunkEngine.classifyApiError(error)
+      const sanitizedMsg = sanitizeDiagnosticMessage(error?.message || classified.reason)
+      console.error(`[Gemini] Model ${modelName} attempt ${attemptCount} error (${classified.type}, HTTP ${classified.httpStatus}):`, sanitizedMsg)
 
-      // 1. Daily Quota Exhaustion: record model and immediately failover (never retry repeatedly)
+      attemptHistory.push({
+        attempt: attemptCount,
+        model: modelName,
+        httpStatus: classified.httpStatus || 500,
+        errorType: classified.type,
+        message: sanitizedMsg
+      })
+
+      if (Array.isArray(options.diagnosticsTrace)) {
+        options.diagnosticsTrace.push(attemptHistory[attemptHistory.length - 1])
+      }
+
+      // 1. Daily Quota Exhaustion: put model on timestamped cooldown and failover immediately (0 retries)
       if (classified.type === 'DAILY_QUOTA_EXHAUSTED' || classified.isDailyExhausted) {
-        console.warn(`[Gemini] Daily quota exhausted on ${modelName}. Blacklisting model for session and failing over.`)
-        dailyExhaustedModels.add(modelName)
+        const cooldownEntry = setModelCooldown(modelName, {
+          retryDelayMs: classified.retryDelayMs !== undefined ? classified.retryDelayMs : classified.suggestedWaitMs,
+          type: 'DAILY_QUOTA_EXHAUSTED',
+          reason: classified.reason,
+          httpStatus: 429
+        })
+        console.warn(`[Gemini] Daily quota exhausted on ${modelName}. Cooldown set until ${cooldownEntry.exhaustedUntilIso} and failing over.`)
         throw {
           model: modelName,
           type: classified.type,
+          httpStatus: 429,
           isDailyExhausted: true,
-          originalError: error,
+          cooldownUntil: cooldownEntry.exhaustedUntilIso,
+          attempts: attemptCount,
+          attemptHistory,
           message: classified.reason
         }
       }
 
-      // 2. Unsupported Model: immediately failover without retrying
-      if (classified.type === 'MODEL_UNSUPPORTED') {
-        console.warn(`[Gemini] Model ${modelName} is unsupported or deprecated. Skipping retries.`)
+      // 2. Permanent Errors (400 / 401 / 403 / 404): never retry
+      if (
+        classified.type === 'MODEL_UNSUPPORTED' ||
+        classified.type === 'PERMISSION_DENIED' ||
+        classified.type === 'INVALID_ARGUMENT'
+      ) {
+        console.warn(`[Gemini] Model ${modelName} failed with permanent ${classified.type} (HTTP ${classified.httpStatus}). Skipping retries.`)
         throw {
           model: modelName,
           type: classified.type,
-          originalError: error,
+          httpStatus: classified.httpStatus,
+          attempts: attemptCount,
+          attemptHistory,
           message: classified.reason
         }
       }
 
-      // 3. Temporary 503 Service Overload: controlled exponential backoff
-      if (classified.type === 'TEMPORARY_503' && attempt < maxRetries) {
-        const delay = (classified.suggestedWaitMs || 2000) * Math.pow(2, attempt)
-        console.log(`[Gemini] Model ${modelName} 503 high demand. Backing off for ${delay}ms before retry...`)
+      // 3. Controlled Request Timeout Retry (at most 1 retry)
+      if (classified.type === 'REQUEST_TIMEOUT' && timeoutRetriesUsed < maxTimeoutRetries && totalRetriesUsed < maxTotalRetries) {
+        timeoutRetriesUsed++
+        totalRetriesUsed++
+        const delay = Math.max(0, timeoutRetryDelayMs)
+        console.log(`[Gemini] Model ${modelName} timed out. Performing controlled timeout retry after ${delay}ms...`)
         if (typeof onRetry === 'function') {
-          onRetry({ attempt: attempt + 1, maxRetries: maxRetries + 1, delayMs: delay, modelName, reason: classified.reason })
+          onRetry({
+            attempt: totalRetriesUsed,
+            maxRetries: maxTotalRetries,
+            delayMs: delay,
+            modelName,
+            httpStatus: classified.httpStatus,
+            errorType: classified.type,
+            reason: classified.reason
+          })
         }
-        await sleep(delay)
+        if (delay > 0) await sleep(delay)
         continue
       }
 
-      // 4. Temporary 429 Rate Limit (burst TPM/RPM) with retry metadata
-      if (classified.type === 'RATE_LIMIT_429' && classified.retryable && attempt < maxRetries) {
-        const delay = Math.min(classified.suggestedWaitMs || 5000, 15000)
-        console.log(`[Gemini] Model ${modelName} 429 rate limit. Waiting ${delay}ms per retry metadata...`)
+      // 4. Temporary 503 Service Overload: exponential backoff + bounded jitter
+      if (classified.type === 'TEMPORARY_503' && unavailableRetriesUsed < max503Retries && totalRetriesUsed < maxTotalRetries) {
+        const expDelay = base503DelayMs * Math.pow(2, unavailableRetriesUsed)
+        const jitter = jitterMaxMs > 0 ? Math.floor(Math.random() * jitterMaxMs) : 0
+        const delay = Math.round(expDelay + jitter)
+        unavailableRetriesUsed++
+        totalRetriesUsed++
+        console.log(`[Gemini] Model ${modelName} 503 high demand. Backing off ${delay}ms before retry...`)
         if (typeof onRetry === 'function') {
-          onRetry({ attempt: attempt + 1, maxRetries: maxRetries + 1, delayMs: delay, modelName, reason: classified.reason })
+          onRetry({
+            attempt: totalRetriesUsed,
+            maxRetries: maxTotalRetries,
+            delayMs: delay,
+            modelName,
+            httpStatus: 503,
+            errorType: classified.type,
+            reason: classified.reason
+          })
         }
-        await sleep(delay)
+        if (delay > 0) await sleep(delay)
         continue
       }
 
-      // Any other error or retries exhausted
+      // 5. Temporary 429 RPM/TPM Rate Limit: respect short Google retryDelay (<= 20s) once, else brief cooldown & failover
+      if (classified.type === 'RATE_LIMIT_429') {
+        if (classified.retryable && rpmRetriesUsed < maxRpmRetries && totalRetriesUsed < maxTotalRetries) {
+          const delay = Math.min(Math.max(100, classified.suggestedWaitMs || 5000), maxRpmWaitMs)
+          rpmRetriesUsed++
+          totalRetriesUsed++
+          console.log(`[Gemini] Model ${modelName} 429 rate limit. Waiting ${delay}ms per retryDelay before retry...`)
+          if (typeof onRetry === 'function') {
+            onRetry({
+              attempt: totalRetriesUsed,
+              maxRetries: maxTotalRetries,
+              delayMs: delay,
+              modelName,
+              httpStatus: 429,
+              errorType: classified.type,
+              reason: classified.reason
+            })
+          }
+          await sleep(delay)
+          continue
+        }
+
+        const rpmCooldown = setModelCooldown(modelName, {
+          retryDelayMs: classified.suggestedWaitMs,
+          type: 'RATE_LIMIT_429',
+          reason: classified.reason,
+          httpStatus: 429
+        })
+        throw {
+          model: modelName,
+          type: classified.type,
+          httpStatus: 429,
+          isDailyExhausted: false,
+          cooldownUntil: rpmCooldown.exhaustedUntilIso,
+          attempts: attemptCount,
+          attemptHistory,
+          message: classified.reason
+        }
+      }
+
       throw {
         model: modelName,
         type: classified.type,
-        originalError: error,
-        message: error.message
+        httpStatus: classified.httpStatus || 500,
+        attempts: attemptCount,
+        attemptHistory,
+        message: sanitizedMsg
       }
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle)
     }
   }
 }
@@ -955,25 +1213,54 @@ ${sub.text}`
 /**
  * Universal Multi-Model Fallback Dispatcher
  * Exact Priority:
+/**
+ * Universal Multi-Model Fallback Dispatcher
+ * Exact Priority:
  * 1. Gemini 3.8 Flash (gemini-3.8-flash)
- * 2. Gemini 3.5 Flash Lite (gemini-3.5-flash-lite)
- * 3. Gemini 3.1 Flash Lite (gemini-3.1-flash-lite)
- * 4. Local Ollama (gemma3:1b)
+ * 2. Gemini 3.5 Flash (gemini-3.5-flash)
+ * 3. Gemini 3.5 Flash Lite (gemini-3.5-flash-lite)
+ * 4. Gemini 3.1 Flash Lite (gemini-3.1-flash-lite)
+ * 5. Local Ollama (gemma3:1b)
  */
 async function executeWithFallbackHierarchy({
   geminiPromptBuilder,
   ollamaExecutor,
   stageName = 'Task',
-  onEvent = null
+  onEvent = null,
+  timeoutMs = DEFAULT_GEMINI_CHUNK_TIMEOUT_MS,
+  diagnosticsCollector = null,
+  backoffOptions = {}
 }) {
   const geminiModels = [PRIMARY_GEMINI_MODEL, ...BACKUP_GEMINI_MODELS]
   const modelErrors = []
+  const diagnosticsTrace = []
+  let totalAttempts = 0
+  let lastErrorType = null
+  let lastHttpStatus = null
+  let primaryCooldownUntil = null
+  let primaryFallbackReason = null
 
   for (let idx = 0; idx < geminiModels.length; idx++) {
     const model = geminiModels[idx]
-    if (dailyExhaustedModels.has(model)) {
-      console.log(`[AI Hierarchy] [${stageName}] Skipping ${model} (daily quota exhausted)`)
-      modelErrors.push({ model, error: 'Daily quota exhausted' })
+    const cooldownState = getModelCooldownState(model)
+    if (cooldownState) {
+      console.log(`[AI Hierarchy] [${stageName}] Skipping ${model} (cooldown active until ${cooldownState.exhaustedUntilIso})`)
+      modelErrors.push({ model, error: `${cooldownState.type} (cooldown until ${cooldownState.exhaustedUntilIso})` })
+      diagnosticsTrace.push({
+        attempt: 0,
+        model,
+        httpStatus: cooldownState.httpStatus || 429,
+        errorType: cooldownState.type,
+        skippedDueToCooldown: true,
+        cooldownUntil: cooldownState.exhaustedUntilIso,
+        message: cooldownState.reason
+      })
+      if (model === PRIMARY_GEMINI_MODEL) {
+        primaryCooldownUntil = cooldownState.exhaustedUntilIso
+        lastErrorType = cooldownState.type
+        lastHttpStatus = cooldownState.httpStatus || 429
+        primaryFallbackReason = `${model} in ${cooldownState.type} cooldown until ${cooldownState.exhaustedUntilIso}`
+      }
       continue
     }
 
@@ -988,34 +1275,86 @@ async function executeWithFallbackHierarchy({
       }
 
       const prompt = geminiPromptBuilder(model)
-      const text = await callGeminiModelWithBackoff(model, prompt, (retryData) => {
-        if (typeof onEvent === 'function') {
-          onEvent('retry_started', {
-            modelName: retryData.modelName,
-            attempt: retryData.attempt,
-            maxRetries: retryData.maxRetries,
-            delayMs: retryData.delayMs,
-            reason: retryData.reason,
-            message: `Retrying ${retryData.modelName} in ${retryData.delayMs}ms (attempt ${retryData.attempt}/${retryData.maxRetries})...`
-          })
+      const perModelTrace = []
+      const text = await callGeminiModelWithBackoff(
+        model,
+        prompt,
+        (retryData) => {
+          if (typeof onEvent === 'function') {
+            onEvent('retry_started', {
+              modelName: retryData.modelName,
+              attempt: retryData.attempt,
+              maxRetries: retryData.maxRetries,
+              delayMs: retryData.delayMs,
+              httpStatus: retryData.httpStatus,
+              errorType: retryData.errorType,
+              reason: retryData.reason,
+              message: `Retrying ${retryData.modelName} in ${retryData.delayMs}ms (attempt ${retryData.attempt}/${retryData.maxRetries})...`
+            })
+          }
+        },
+        {
+          ...backoffOptions,
+          timeoutMs: backoffOptions.timeoutMs !== undefined ? backoffOptions.timeoutMs : timeoutMs,
+          stageName,
+          diagnosticsTrace: perModelTrace
         }
-      })
+      )
+
+      diagnosticsTrace.push(...perModelTrace)
+      totalAttempts += perModelTrace.length || 1
       console.log(`[AI Hierarchy] [${stageName}] Succeeded with Gemini model: ${model}`)
+
+      const stageDiagnostic = {
+        stage: stageName,
+        requestedModel: PRIMARY_GEMINI_MODEL,
+        actualModel: model,
+        provider: 'Gemini',
+        attempts: totalAttempts,
+        httpStatus: lastHttpStatus || 200,
+        finalHttpStatus: 200,
+        errorType: lastErrorType,
+        fallbackReason: model === PRIMARY_GEMINI_MODEL ? null : (primaryFallbackReason || `${PRIMARY_GEMINI_MODEL} failed prior to ${model}`),
+        cooldownUntil: primaryCooldownUntil,
+        attemptDetails: diagnosticsTrace,
+        timestamp: new Date().toISOString()
+      }
+      if (Array.isArray(diagnosticsCollector)) {
+        diagnosticsCollector.push(stageDiagnostic)
+      }
+
       return {
         provider: 'Gemini',
         model: model,
-        text: text
+        text: text,
+        diagnostics: stageDiagnostic
       }
     } catch (err) {
-      console.warn(`[AI Hierarchy] [${stageName}] Gemini model ${model} failed:`, err.message || err)
-      modelErrors.push({ model, error: err.message || String(err) })
+      const errHistory = Array.isArray(err?.attemptHistory) ? err.attemptHistory : []
+      if (errHistory.length > 0) {
+        diagnosticsTrace.push(...errHistory)
+      }
+      totalAttempts += err?.attempts || errHistory.length || 1
+      const errMsg = sanitizeDiagnosticMessage(err?.message || String(err))
+      lastErrorType = err?.type || lastErrorType || 'GENERAL_ERROR'
+      lastHttpStatus = err?.httpStatus || lastHttpStatus || 500
+      if (model === PRIMARY_GEMINI_MODEL) {
+        primaryFallbackReason = errMsg
+        if (err?.cooldownUntil) primaryCooldownUntil = err.cooldownUntil
+      }
+
+      console.warn(`[AI Hierarchy] [${stageName}] Gemini model ${model} failed:`, errMsg)
+      modelErrors.push({ model, error: errMsg })
 
       const nextModel = geminiModels[idx + 1] || OLLAMA_MODEL
       if (typeof onEvent === 'function') {
         onEvent('model_fallback', {
           fromModel: model,
           toModel: nextModel,
-          reason: err.message || 'Model call failed or quota exhausted',
+          httpStatus: lastHttpStatus,
+          errorType: lastErrorType,
+          cooldownUntil: err?.cooldownUntil || null,
+          reason: errMsg || 'Model call failed or quota exhausted',
           message: `Model ${model} unavailable. Falling back to ${nextModel}...`
         })
       }
@@ -1034,16 +1373,53 @@ async function executeWithFallbackHierarchy({
   }
 
   try {
+    totalAttempts++
     const text = await ollamaExecutor()
     console.log(`[AI Hierarchy] [${stageName}] Succeeded with Local Ollama (${OLLAMA_MODEL})!`)
+
+    const stageDiagnostic = {
+      stage: stageName,
+      requestedModel: PRIMARY_GEMINI_MODEL,
+      actualModel: OLLAMA_MODEL,
+      provider: 'Ollama',
+      attempts: totalAttempts,
+      httpStatus: lastHttpStatus || 503,
+      finalHttpStatus: 200,
+      errorType: lastErrorType,
+      fallbackReason: primaryFallbackReason || 'All Gemini models failed or in cooldown',
+      cooldownUntil: primaryCooldownUntil,
+      attemptDetails: diagnosticsTrace,
+      timestamp: new Date().toISOString()
+    }
+    if (Array.isArray(diagnosticsCollector)) {
+      diagnosticsCollector.push(stageDiagnostic)
+    }
+
     return {
       provider: 'Ollama',
       model: OLLAMA_MODEL,
-      text: text
+      text: text,
+      diagnostics: stageDiagnostic
     }
   } catch (ollamaErr) {
-    console.error(`[AI Hierarchy] [${stageName}] Local Ollama backup failed:`, ollamaErr.message)
     const geminiSummary = modelErrors.map(e => `${e.model}: ${e.error}`).join(' | ')
+    const failDiagnostic = {
+      stage: stageName,
+      requestedModel: PRIMARY_GEMINI_MODEL,
+      actualModel: null,
+      provider: null,
+      attempts: totalAttempts,
+      httpStatus: lastHttpStatus || 503,
+      errorType: lastErrorType || 'ALL_PROVIDERS_FAILED',
+      fallbackReason: sanitizeDiagnosticMessage(geminiSummary),
+      cooldownUntil: primaryCooldownUntil,
+      attemptDetails: diagnosticsTrace,
+      timestamp: new Date().toISOString()
+    }
+    if (Array.isArray(diagnosticsCollector)) {
+      diagnosticsCollector.push(failDiagnostic)
+    }
+    console.error(`[AI Hierarchy] [${stageName}] Local Ollama backup failed:`, ollamaErr.message)
     throw new Error(`All AI providers failed. [Gemini: ${geminiSummary}] [Ollama: ${ollamaErr.message}]`)
   }
 }
@@ -1144,6 +1520,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
   let lastValidProgress = 2
   let currentStage = 'initialization'
   const selectedLanguage = validateLanguage(language)
+  const pipelineDiagnostics = []
 
   const emit = (type, data = {}) => {
     if (typeof data.progressPercentage === 'number') {
@@ -1376,7 +1753,9 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         stageName: `Single Pass Notes (${selectedLanguage})`,
         geminiPromptBuilder: (modelName) => buildSingleChunkMasterPrompt(singlePromptInput, displayTitle, selectedLanguage, { subjectProfile: sourceSubjectProfile }),
         ollamaExecutor: () => callOllamaWithSubChunks(singlePromptInput, 'synthesize', { title: displayTitle, language: selectedLanguage, subjectProfile: sourceSubjectProfile }),
-        onEvent: emit
+        onEvent: emit,
+        timeoutMs: DEFAULT_GEMINI_SYNTHESIS_TIMEOUT_MS,
+        diagnosticsCollector: pipelineDiagnostics
       })
 
       if (!singleResult || typeof singleResult.text !== 'string' || !singleResult.text.trim()) {
@@ -1416,6 +1795,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       activeManifest.provider = singleResult.provider
       activeManifest.model = singleResult.model
       activeManifest.completenessAudit = singleCompletenessAudit
+      activeManifest.modelDiagnostics = pipelineDiagnostics
       activeManifest.completedAt = new Date().toISOString()
       chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
 
@@ -1484,6 +1864,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         topicCoverage: { topicCoveragePercent: 100, verified: singleCompletenessAudit.isAcceptable },
         coverage: { coveragePercent: 100, verified: singleCompletenessAudit.isAcceptable },
         completenessAudit: singleCompletenessAudit,
+        modelDiagnostics: pipelineDiagnostics,
         visualKnowledgeManifest: autoVisualKnowledgeManifest
       }
 
@@ -1578,7 +1959,9 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
           stageName: `Chunk ${chunk.index + 1}/${chunks.length} (${selectedLanguage})`,
           geminiPromptBuilder: (modelName) => chunkEngine.buildChunkExtractionPrompt(chunkPromptInput, chunk.index, chunks.length, prevContext, selectedLanguage, displayTitle, { subjectProfile: sourceSubjectProfile }),
           ollamaExecutor: () => callOllamaWithSubChunks(chunkPromptInput, 'extract', { title: displayTitle, language: selectedLanguage, subjectProfile: sourceSubjectProfile }),
-          onEvent: emit
+          onEvent: emit,
+          timeoutMs: DEFAULT_GEMINI_CHUNK_TIMEOUT_MS,
+          diagnosticsCollector: pipelineDiagnostics
         })
 
         const inventory = chunkEngine.extractInventoryFromSummary(chunkResult.text)
@@ -1685,7 +2068,9 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
           stageName: `Module Reduction Part ${partIdx}/${totalParts} (${selectedLanguage})`,
           geminiPromptBuilder: (modelName) => chunkEngine.buildIntermediateModulePrompt(batchNotes, partIdx, totalParts, selectedLanguage, displayTitle, { subjectProfile: sourceSubjectProfile }),
           ollamaExecutor: () => callOllamaWithSubChunks(batchNotes, 'extract', { title: displayTitle, language: selectedLanguage, subjectProfile: sourceSubjectProfile }),
-          onEvent: emit
+          onEvent: emit,
+          timeoutMs: DEFAULT_GEMINI_SYNTHESIS_TIMEOUT_MS,
+          diagnosticsCollector: pipelineDiagnostics
         })
         return reduced.text
       },
@@ -1707,7 +2092,9 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         stageName: `Master Synthesis (${selectedLanguage})`,
         geminiPromptBuilder: (modelName) => chunkEngine.buildMasterSynthesisPrompt(combinedSummaries, displayTitle, selectedLanguage, { subjectProfile: sourceSubjectProfile }),
         ollamaExecutor: () => callOllamaWithSubChunks(combinedSummaries, 'synthesize', { title: displayTitle, language: selectedLanguage, subjectProfile: sourceSubjectProfile }),
-        onEvent: emit
+        onEvent: emit,
+        timeoutMs: DEFAULT_GEMINI_SYNTHESIS_TIMEOUT_MS,
+        diagnosticsCollector: pipelineDiagnostics
       })
 
       if (synthesisResult && synthesisResult.text && synthesisResult.text.trim().length >= 100) {
@@ -1835,6 +2222,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
     activeManifest.characterCoverage = charCoverage
     activeManifest.topicCoverage = topicCoverageReport
     activeManifest.completenessAudit = completenessAudit
+    activeManifest.modelDiagnostics = pipelineDiagnostics
     activeManifest.completedAt = new Date().toISOString()
     chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
 
@@ -1866,6 +2254,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       topicCoverage: topicCoverageReport,
       coverage: topicCoverageReport,
       completenessAudit,
+      modelDiagnostics: pipelineDiagnostics,
       visualKnowledgeManifest: autoVisualKnowledgeManifest
     }
 
@@ -3775,12 +4164,14 @@ app.post('/api/snips/:videoId/:snipId/analyze', requireAuth, aiApiLimiter, async
       }
     }
 
-    // Check if model is marked as daily quota exhausted
-    if (dailyExhaustedModels.has(activeVisionModel)) {
+    // Check if model is in temporary quota cooldown
+    const snipCooldown = getModelCooldownState(activeVisionModel)
+    if (snipCooldown) {
       return res.status(429).json({
         success: false,
         quotaExhausted: true,
-        message: 'Gemini free-tier daily quota is currently exhausted. Please try again tomorrow or continue studying with the original visual.'
+        cooldownUntil: snipCooldown.exhaustedUntilIso,
+        message: 'Gemini free-tier quota cooldown is active. Please try again shortly or continue studying with the original visual.'
       })
     }
 
@@ -3956,11 +4347,13 @@ app.post('/api/visual/analyze-image', requireAuth, aiApiLimiter, (req, res, next
       }
     }
 
-    if (dailyExhaustedModels.has(activeVisionModel)) {
+    const imgCooldown = getModelCooldownState(activeVisionModel)
+    if (imgCooldown) {
       return res.status(429).json({
         success: false,
         quotaExhausted: true,
-        message: 'Gemini free-tier quota exhausted.'
+        cooldownUntil: imgCooldown.exhaustedUntilIso,
+        message: 'Gemini free-tier quota cooldown is active. Please retry after cooldown expires.'
       })
     }
 
@@ -4058,6 +4451,13 @@ module.exports = {
   callOllamaWithSubChunks,
   executeWithFallbackHierarchy,
   dailyExhaustedModels,
+  modelCooldownMap,
+  getModelCooldownState,
+  setModelCooldown,
+  clearModelCooldown,
+  clearAllModelCooldowns,
+  DEFAULT_GEMINI_CHUNK_TIMEOUT_MS,
+  DEFAULT_GEMINI_SYNTHESIS_TIMEOUT_MS,
   activeJobs,
   runOptionalAuth,
   buildSingleChunkMasterPrompt,

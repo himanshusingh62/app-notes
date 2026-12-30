@@ -781,89 +781,177 @@ function clearVideoCache(baseDir, videoId, userId = null) {
   }
 }
 
+function parseRetryDelayMs(message) {
+  if (!message || typeof message !== 'string') return null;
+
+  // Matches duration strings like "14h59m41s", "2m30s", "500ms", "retry in 42.5s", "retryDelay":"53981s", "30s"
+  const hmsMatch = message.match(/\b(?:(\d+)h\s*)?(\d+)m\s*([\d.]+)s\b/i);
+  if (hmsMatch) {
+    const hrs = Number(hmsMatch[1]) || 0;
+    const mins = Number(hmsMatch[2]) || 0;
+    const secs = Number(hmsMatch[3]) || 0;
+    const totalMs = (hrs * 3600 + mins * 60 + secs) * 1000;
+    return Number.isFinite(totalMs) && totalMs > 0 ? Math.ceil(totalMs) : null;
+  }
+
+  const msMatch = message.match(/retry(?:Delay)?[\\"\s:=]+(\d+(?:\.\d+)?)\s*ms\b/i)
+    || message.match(/^\s*(\d+(?:\.\d+)?)\s*ms\s*$/i);
+  if (msMatch && msMatch[1]) {
+    const val = parseFloat(msMatch[1]);
+    return Number.isFinite(val) && val > 0 ? Math.ceil(val) : null;
+  }
+
+  const secMatch = message.match(/retry\s+in\s+([\d.]+)\s*s\b/i)
+    || message.match(/retryDelay[\\"\s:=]+([\d.]+)\s*s\b/i)
+    || message.match(/^\s*([\d.]+)\s*s\s*$/i);
+  if (secMatch && secMatch[1]) {
+    const val = parseFloat(secMatch[1]);
+    return Number.isFinite(val) && val > 0 ? Math.ceil(val * 1000) : null;
+  }
+
+  return null;
+}
+
 /**
  * Parses and classifies API errors precisely.
- * Distinguishes 503 temporary overload, burst rate limits (429), daily quota exhaustion (429), and model errors.
+ * Distinguishes 503 temporary overload, burst rate limits (429), daily quota exhaustion (429),
+ * permanent model/permission errors (400/401/403/404), and request timeouts.
  */
 function classifyApiError(error) {
-  const status = error.status || error.statusCode || error.code || 0;
-  const message = String(error.message || '');
+  const errObj = (error && typeof error === 'object') ? error : {};
+  const rawStatus = Number(errObj.status || errObj.statusCode || errObj?.response?.status || errObj.httpStatus || 0);
+  const message = String(errObj.message || error || '');
+  const code = String(errObj.code || errObj.name || '');
 
-  // 1. Check for 503 (Service Unavailable / Spikes in demand)
-  const is503 = status === 503 ||
-    message.includes('503') ||
-    message.includes('UNAVAILABLE') ||
-    message.includes('high demand') ||
-    message.includes('overloaded');
+  const parsedStatusMatch = message.match(/"code"\s*:\s*(400|401|403|404|429|503)\b/) || message.match(/\bHTTP\s+(400|401|403|404|429|503)\b/i);
+  const httpStatus = rawStatus || (parsedStatusMatch ? Number(parsedStatusMatch[1]) : 0);
+  const hasKnownHttpStatus = httpStatus === 400 || httpStatus === 401 || httpStatus === 403 || httpStatus === 404 || httpStatus === 429 || httpStatus === 503;
 
-  if (is503) {
+  // 0. Request Timeout / Client Abort (check before generic message inspection)
+  const isTimeout = code === 'AbortError' ||
+    errObj.isTimeout === true ||
+    /timed?\s*out/i.test(message) ||
+    message.includes('TIMEOUT') ||
+    /abort(?:ed)?/i.test(code) ||
+    /request\s+aborted/i.test(message);
+
+  if (isTimeout) {
     return {
-      type: 'TEMPORARY_503',
+      type: 'REQUEST_TIMEOUT',
+      httpStatus: httpStatus || 504,
       retryable: true,
-      suggestedWaitMs: 2000,
-      reason: 'Gemini model is currently experiencing high demand.'
+      suggestedWaitMs: 1500,
+      reason: 'Request timed out waiting for AI response.'
     };
   }
 
-  // 2. Check for 429 Quota / Rate Limits
-  const is429 = status === 429 ||
-    message.includes('429') ||
-    message.includes('RESOURCE_EXHAUSTED') ||
-    message.includes('quota');
+  // 1. Check for 429 Quota / Rate Limits (explicit HTTP 429 takes strict precedence over substring noise)
+  const is429 = httpStatus === 429 ||
+    (!hasKnownHttpStatus && (
+      /\b429\b/.test(message) ||
+      message.includes('RESOURCE_EXHAUSTED') ||
+      /\bquota\b/i.test(message)
+    ));
 
   if (is429) {
-    // Check if daily quota is exhausted
-    const isDaily = message.includes('RequestsPerDay') ||
-      message.includes('PerDayPerModel') ||
-      message.includes('daily') ||
-      message.includes('Daily quota');
+    const retryDelayMs = parseRetryDelayMs(message);
 
-    // Extract retry delay if present in error response
-    let retryDelayMs = null;
-    const retryMatch = message.match(/retry in\s+([\d.]+)\s*s/i) || message.match(/retryDelay"?:\s*"(\d+)s"/i);
-    if (retryMatch && retryMatch[1]) {
-      retryDelayMs = Math.ceil(parseFloat(retryMatch[1]) * 1000);
-    }
+    // Daily exhaustion if explicit per-day metric matches OR retryDelay is >= 120 seconds (2+ minutes)
+    const hasDailySignal = message.includes('RequestsPerDay') ||
+      message.includes('PerDayPerModel') ||
+      message.includes('GenerateRequestsPerDay') ||
+      /\bdaily\b/i.test(message) ||
+      message.includes('Daily quota') ||
+      (retryDelayMs !== null && retryDelayMs >= 120000);
+
+    const isDaily = Boolean(hasDailySignal);
+    const rpmRetryable = !isDaily && (retryDelayMs === null || retryDelayMs <= 20000);
 
     return {
       type: isDaily ? 'DAILY_QUOTA_EXHAUSTED' : 'RATE_LIMIT_429',
+      httpStatus: 429,
       isDailyExhausted: isDaily,
-      retryable: !isDaily && retryDelayMs !== null && retryDelayMs <= 15000,
-      suggestedWaitMs: retryDelayMs || 5000,
+      retryable: rpmRetryable,
+      retryDelayMs,
+      suggestedWaitMs: retryDelayMs !== null ? retryDelayMs : (isDaily ? null : 5000),
       reason: isDaily
         ? 'Daily free-tier request quota exhausted for this model.'
         : 'Per-minute token or request rate limit reached.'
     };
   }
 
-  // 3. Model unsupported or deprecated (404 / 400)
-  const isModelMissing = status === 404 ||
-    message.includes('404') ||
-    message.includes('not found') ||
-    message.includes('no longer available');
+  // 2. Permission / Auth / Billing Disabled (401 / 403 — permanent, never retryable)
+  const isPermissionError = httpStatus === 401 ||
+    httpStatus === 403 ||
+    (!hasKnownHttpStatus && (
+      message.includes('PERMISSION_DENIED') ||
+      message.includes('API_KEY_INVALID') ||
+      /api key not valid/i.test(message)
+    ));
+
+  if (isPermissionError) {
+    return {
+      type: 'PERMISSION_DENIED',
+      httpStatus: httpStatus || 403,
+      retryable: false,
+      suggestedWaitMs: 0,
+      reason: 'API key permission denied or invalid for this model.'
+    };
+  }
+
+  // 3. Model unsupported or deprecated (404 — permanent, never retryable)
+  const isModelMissing = httpStatus === 404 ||
+    (httpStatus === 0 && (
+      /\b404\b/.test(message) ||
+      /\bnot found\b/i.test(message) ||
+      /no longer available/i.test(message)
+    ));
 
   if (isModelMissing) {
     return {
       type: 'MODEL_UNSUPPORTED',
+      httpStatus: httpStatus || 404,
       retryable: false,
       suggestedWaitMs: 0,
       reason: 'Model ID is not supported or deprecated for this API key.'
     };
   }
 
-  // 4. Request Timeout
-  const isTimeout = message.includes('timed out') || message.includes('TIMEOUT') || message.includes('AbortError');
-  if (isTimeout) {
+  // 4. Invalid Request Parameters (400 — permanent, never retryable)
+  const isInvalidArg = httpStatus === 400 ||
+    (!hasKnownHttpStatus && message.includes('INVALID_ARGUMENT'));
+  if (isInvalidArg) {
     return {
-      type: 'REQUEST_TIMEOUT',
+      type: 'INVALID_ARGUMENT',
+      httpStatus: 400,
+      retryable: false,
+      suggestedWaitMs: 0,
+      reason: 'Model rejected request parameters as invalid.'
+    };
+  }
+
+  // 5. Check for 503 (Service Unavailable / Spikes in demand)
+  const is503 = httpStatus === 503 ||
+    (httpStatus === 0 && (
+      /\b503\b/.test(message) ||
+      message.includes('UNAVAILABLE') ||
+      message.includes('high demand') ||
+      message.includes('overloaded')
+    ));
+
+  if (is503) {
+    return {
+      type: 'TEMPORARY_503',
+      httpStatus: 503,
       retryable: true,
-      suggestedWaitMs: 1000,
-      reason: 'Request timed out waiting for AI response.'
+      suggestedWaitMs: 3000,
+      reason: 'Gemini model is currently experiencing high demand.'
     };
   }
 
   return {
     type: 'GENERAL_ERROR',
+    httpStatus: httpStatus || 500,
     retryable: false,
     suggestedWaitMs: 0,
     reason: message || 'Unknown error occurred.'
@@ -2599,6 +2687,7 @@ module.exports = {
   saveVideoManifest,
   clearVideoCache,
   calculateCharacterCoverage,
+  parseRetryDelayMs,
   classifyApiError,
   analyzeSourceSubjectProfile,
   buildSubjectGuidanceBlock,
