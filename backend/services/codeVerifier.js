@@ -54,6 +54,31 @@ function dedentCode(code) {
   return lines.map((line) => (line.trim() ? line.slice(minIndent) : '')).join('\n')
 }
 
+function maskTripleQuotedStringsPreserveLines(code) {
+  if (!code || typeof code !== 'string') return ''
+  let out = ''
+  let i = 0
+  while (i < code.length) {
+    if (
+      (code[i] === '"' && code[i + 1] === '"' && code[i + 2] === '"') ||
+      (code[i] === "'" && code[i + 1] === "'" && code[i + 2] === "'")
+    ) {
+      const delim = code.slice(i, i + 3)
+      const closeIdx = code.indexOf(delim, i + 3)
+      if (closeIdx !== -1) {
+        const chunk = code.slice(i, closeIdx + 3)
+        const lineCount = chunk.split(/\r?\n/).length
+        out += Array(lineCount).fill('""').join('\n')
+        i = closeIdx + 3
+        continue
+      }
+    }
+    out += code[i]
+    i++
+  }
+  return out
+}
+
 /**
  * Pure-JS structural Python syntax validator (portable even on Python-less hosts)
  * + native Python `ast.parse` when Python 3 is installed.
@@ -73,7 +98,8 @@ function validatePythonSyntax(rawCode) {
   }
 
   // 1. Structural JS checks catching missing assignment operators (`visited set()`, `queue []`, etc.)
-  const lines = code.split(/\r?\n/)
+  const maskedForStructural = maskTripleQuotedStringsPreserveLines(code)
+  const lines = maskedForStructural.split(/\r?\n/)
   const bracketStack = []
   const pairs = { '(': ')', '[': ']', '{': '}' }
   const closers = new Set([')', ']', '}'])
@@ -217,9 +243,26 @@ function verifyAndReconcileMarkdownCodeBlocks(markdownText) {
   }
 
   const reports = []
-  const codeBlockRegex = /```(python|py)\s*\n([\s\S]*?)```/gi
+  const codeBlockRegex = /```(python|py|java|javascript|js|typescript|ts|cpp|c\+\+|c)\s*\n([\s\S]*?)```/gi
 
   const updatedMarkdown = markdownText.replace(codeBlockRegex, (fullMatch, lang, body) => {
+    const normLang = String(lang || '').toLowerCase()
+    if (normLang !== 'python' && normLang !== 'py') {
+      const downgraded = body.replace(
+        /(^|\n)([ \t]*)(#|\/\/)\s*Verified\s+Output(?:\s+Traces?)?\s*:/gi,
+        '$1$2$3 Expected Output (Unverified):'
+      )
+      const hasOutputHeader = /(?:Expected|Verified)\s+Output/i.test(body)
+      reports.push({
+        language: lang,
+        syntaxValid: null,
+        syntaxErrors: [],
+        outputStatus: hasOutputHeader ? 'unverified' : 'no_output_block',
+        reason: 'non_python_not_executed'
+      })
+      return `\`\`\`${lang}\n${downgraded.trimEnd()}\n\`\`\``
+    }
+
     const syntax = validatePythonSyntax(body)
     const outputRegex = /(?:\n[ \t]*#\s*(?:Verified\s+Output|Expected\s+Output(?:\s+Traces?)?)\s*:\s*\n)((?:[ \t]*#.*\n?)+)/i
     const outputMatch = body.match(outputRegex)

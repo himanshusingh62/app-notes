@@ -41,11 +41,11 @@ function validateVideoFile(filePath, options = {}) {
     return { valid: false, error: 'Video file path must be a non-empty string.' };
   }
 
-  // Path traversal check
+  // Path traversal check (enforce exact directory boundary with path.sep)
   const resolved = path.resolve(filePath);
   if (options.allowedBaseDir) {
     const resolvedBase = path.resolve(options.allowedBaseDir);
-    if (!resolved.startsWith(resolvedBase)) {
+    if (resolved !== resolvedBase && !resolved.startsWith(resolvedBase + path.sep)) {
       return { valid: false, error: 'Path traversal detected. File is outside authorized directory.' };
     }
   }
@@ -173,6 +173,52 @@ function calculateSamplingTimestamps(duration, options = {}) {
 }
 
 /**
+ * Optionally detects visual scene transitions via FFmpeg `select='gt(scene, threshold)'`
+ * and falls back gracefully to deterministic uniform sampling if FFmpeg fails or detects 0 cuts.
+ */
+function detectSceneChangeTimestamps(videoPath, duration, options = {}) {
+  const threshold = Number.isFinite(Number(options.sceneThreshold)) ? Number(options.sceneThreshold) : 0.22;
+  const maxFrames = Math.max(1, options.maxFrames || DEFAULT_MAX_FRAMES);
+  const sampleInterval = Math.max(5, options.sampleInterval || DEFAULT_SAMPLE_INTERVAL);
+
+  try {
+    const res = cp.spawnSync(
+      ffmpegPath,
+      [
+        '-v', 'info',
+        '-i', videoPath,
+        '-vf', `select='gt(scene,${threshold})',showinfo`,
+        '-f', 'null',
+        '-'
+      ],
+      { encoding: 'utf8', timeout: 45000, maxBuffer: 10 * 1024 * 1024 }
+    );
+
+    const logText = `${res.stdout || ''}\n${res.stderr || ''}`;
+    const detected = [];
+    const ptsRegex = /pts_time:([0-9]+(?:\.[0-9]+)?)/g;
+    let match;
+    while ((match = ptsRegex.exec(logText)) !== null) {
+      const t = Number(parseFloat(match[1]).toFixed(2));
+      if (Number.isFinite(t) && t >= 0 && (duration <= 0 || t <= duration)) {
+        if (detected.length === 0 || (t - detected[detected.length - 1]) >= 4.0) {
+          detected.push(t);
+        }
+      }
+      if (detected.length >= maxFrames) break;
+    }
+
+    if (detected.length >= 2) {
+      return detected.slice(0, maxFrames);
+    }
+  } catch (err) {
+    console.warn('[FrameExtractor] Scene detection unavailable, falling back to uniform sampling:', err.message);
+  }
+
+  return calculateSamplingTimestamps(duration, { sampleInterval, maxFrames });
+}
+
+/**
  * Computes a 64-bit difference hash (dHash) from a JPEG frame using FFmpeg 9x8 grayscale downscale.
  * Produces a 16-character hexadecimal string.
  */
@@ -277,12 +323,98 @@ function extractSingleFrame(videoPath, timestamp, outputPath, options = {}) {
     fs.renameSync(tempPath, outputPath);
     return true;
   } catch (err) {
-    // Clean up temporary file on failure
     if (fs.existsSync(tempPath)) {
       try { fs.unlinkSync(tempPath); } catch (_) {}
     }
     throw err;
   }
+}
+
+/**
+ * Asynchronous, cancellable single-frame extraction via child_process.spawn.
+ * Registers child handle on jobState.currentProcess so cancelExtraction terminates FFmpeg immediately.
+ */
+function extractSingleFrameAsync(videoPath, timestamp, outputPath, options = {}, jobState = null) {
+  return new Promise((resolve, reject) => {
+    if (jobState?.isCancelled) {
+      return reject(new Error('Frame extraction cancelled by user.'));
+    }
+
+    const targetWidth = options.targetWidth || DEFAULT_TARGET_WIDTH;
+    const tempPath = `${outputPath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.jpg`;
+    const scaleFilter = `scale=min(${targetWidth}\\,iw):-2`;
+
+    const child = cp.spawn(
+      ffmpegPath,
+      [
+        '-y',
+        '-v', 'error',
+        '-ss', String(timestamp),
+        '-i', videoPath,
+        '-vframes', '1',
+        '-vf', scaleFilter,
+        '-f', 'image2',
+        '-q:v', '3',
+        tempPath
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
+    );
+
+    if (jobState) {
+      jobState.currentProcess = child;
+    }
+
+    let stderrText = '';
+    child.stderr?.on('data', (chunk) => {
+      if (stderrText.length < 2048) stderrText += String(chunk);
+    });
+
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch (_) {}
+      if (fs.existsSync(tempPath)) {
+        try { fs.unlinkSync(tempPath); } catch (_) {}
+      }
+      reject(new Error(`FFmpeg frame extraction timed out at ${timestamp}s.`));
+    }, 15000);
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      if (jobState && jobState.currentProcess === child) jobState.currentProcess = null;
+      if (fs.existsSync(tempPath)) {
+        try { fs.unlinkSync(tempPath); } catch (_) {}
+      }
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (jobState && jobState.currentProcess === child) jobState.currentProcess = null;
+
+      if (jobState?.isCancelled) {
+        if (fs.existsSync(tempPath)) {
+          try { fs.unlinkSync(tempPath); } catch (_) {}
+        }
+        return reject(new Error('Frame extraction cancelled by user.'));
+      }
+
+      if (code !== 0 || !fs.existsSync(tempPath) || fs.statSync(tempPath).size === 0) {
+        if (fs.existsSync(tempPath)) {
+          try { fs.unlinkSync(tempPath); } catch (_) {}
+        }
+        return reject(new Error(stderrText.trim() || `FFmpeg exited with code ${code} at ${timestamp}s.`));
+      }
+
+      try {
+        fs.renameSync(tempPath, outputPath);
+        resolve(true);
+      } catch (renameErr) {
+        if (fs.existsSync(tempPath)) {
+          try { fs.unlinkSync(tempPath); } catch (_) {}
+        }
+        reject(renameErr);
+      }
+    });
+  });
 }
 
 /**
@@ -359,19 +491,34 @@ function formatTimestampSeconds(seconds) {
 }
 
 /**
- * Cancels an in-progress frame extraction job.
+ * Cancels an in-progress frame extraction job (matches exact jobId or userId_videoId prefix).
  */
-function cancelExtraction(jobId) {
-  const job = activeJobs.get(jobId);
-  if (job) {
-    job.isCancelled = true;
-    if (job.currentProcess) {
-      try { job.currentProcess.kill('SIGTERM'); } catch (_) {}
+function cancelExtraction(jobIdOrPrefix) {
+  if (!jobIdOrPrefix) return false;
+  let cancelled = false;
+
+  const exact = activeJobs.get(jobIdOrPrefix);
+  if (exact) {
+    exact.isCancelled = true;
+    if (exact.currentProcess) {
+      try { exact.currentProcess.kill('SIGTERM'); } catch (_) {}
     }
-    activeJobs.delete(jobId);
-    return true;
+    activeJobs.delete(jobIdOrPrefix);
+    cancelled = true;
   }
-  return false;
+
+  for (const [id, job] of activeJobs.entries()) {
+    if (id === jobIdOrPrefix || id.startsWith(`${jobIdOrPrefix}_`)) {
+      job.isCancelled = true;
+      if (job.currentProcess) {
+        try { job.currentProcess.kill('SIGTERM'); } catch (_) {}
+      }
+      activeJobs.delete(id);
+      cancelled = true;
+    }
+  }
+
+  return cancelled;
 }
 
 /**
@@ -396,8 +543,14 @@ async function extractVideoFrames(videoPath, videoId, options = {}, progressCall
   const maxFrames = options.maxFrames || DEFAULT_MAX_FRAMES;
   const dedupThreshold = options.dedupThreshold !== undefined ? options.dedupThreshold : DEFAULT_DEDUP_THRESHOLD;
 
-  // Calculate target timestamps
-  const targetTimestamps = calculateSamplingTimestamps(metadata.duration, { sampleInterval, maxFrames });
+  // Calculate target timestamps (supports optional FFmpeg scene-change keyframes with uniform fallback)
+  const targetTimestamps = options.sceneDetect
+    ? detectSceneChangeTimestamps(validation.resolvedPath, metadata.duration, {
+        sampleInterval,
+        maxFrames,
+        sceneThreshold: options.sceneThreshold
+      })
+    : calculateSamplingTimestamps(metadata.duration, { sampleInterval, maxFrames });
 
   // Register active job for cancellation
   const jobId = `${userId ? userId + '_' : ''}${safeVid}_${Date.now()}`;
@@ -465,8 +618,8 @@ async function extractVideoFrames(videoPath, videoId, options = {}, progressCall
       const filename = `frame_${formattedTs}_${String(Math.round((ts % 1) * 100)).padStart(2, '0')}.jpg`;
       const frameOutputPath = path.join(framesDir, filename);
 
-      // Extract single frame
-      extractSingleFrame(validation.resolvedPath, ts, frameOutputPath, options);
+      // Extract single frame asynchronously so cancellation can terminate FFmpeg cleanly
+      await extractSingleFrameAsync(validation.resolvedPath, ts, frameOutputPath, options, jobState);
 
       // Compute perceptual hash
       const frameHash = computeFrameHash(frameOutputPath);
@@ -559,10 +712,12 @@ module.exports = {
   validateVideoFile,
   probeVideoMetadata,
   calculateSamplingTimestamps,
+  detectSceneChangeTimestamps,
   computeFrameHash,
   calculateHammingDistance,
   isDuplicateFrame,
   extractSingleFrame,
+  extractSingleFrameAsync,
   getFramesCacheDir,
   getVideoFrameManifest,
   saveVideoFrameManifest,

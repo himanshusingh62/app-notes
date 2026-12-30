@@ -181,7 +181,7 @@ function saveSnipManifest(baseDir = storagePersistence.getStorageBaseDir(), vide
  * @param {Buffer} imageBuffer
  * @returns {{ snip: object, manifest: object }}
  */
-function saveSnip(baseDir = path.resolve('backend/cache'), videoId, userId, snipMeta = {}, imageBuffer) {
+function saveSnip(baseDir = storagePersistence.getStorageBaseDir(), videoId, userId, snipMeta = {}, imageBuffer) {
   if (!validateVideoId(videoId)) {
     throw new Error('Invalid videoId. Must be 1-128 alphanumeric, underscore, or hyphen characters.');
   }
@@ -191,7 +191,18 @@ function saveSnip(baseDir = path.resolve('backend/cache'), videoId, userId, snip
     throw new Error(`Snip image validation failed: ${validation.error}`);
   }
 
-  // Enforce lecture snip quota per video
+  const imageHash = crypto.createHash('sha256').update(imageBuffer).digest('hex');
+
+  // Parse timestamps before writing to enable identical hash+timestamp deduplication
+  let timestampSeconds = null;
+  if (typeof snipMeta.timestampSeconds === 'number' && !isNaN(snipMeta.timestampSeconds) && snipMeta.timestampSeconds >= 0) {
+    timestampSeconds = Math.round(snipMeta.timestampSeconds * 10) / 10;
+  } else if (typeof snipMeta.timestampSeconds === 'string') {
+    const parsedSec = parseFloat(snipMeta.timestampSeconds);
+    if (!isNaN(parsedSec) && parsedSec >= 0) timestampSeconds = Math.round(parsedSec * 10) / 10;
+  }
+
+  // Enforce lecture snip quota & deduplicate exact duplicate image at same timestamp
   let manifest = getSnipManifest(baseDir, videoId, userId);
   if (!manifest) {
     manifest = {
@@ -203,6 +214,15 @@ function saveSnip(baseDir = path.resolve('backend/cache'), videoId, userId, snip
       manifestVersion: SNIP_MANIFEST_VERSION,
       snips: []
     };
+  }
+
+  if (!snipMeta.allowDuplicate) {
+    const existingDuplicate = manifest.snips.find(
+      (s) => s.imageHash === imageHash && (s.timestampSeconds ?? null) === timestampSeconds
+    );
+    if (existingDuplicate) {
+      return { snip: existingDuplicate, manifest, deduplicated: true };
+    }
   }
 
   if (manifest.snips.length >= MAX_SNIPS_PER_LECTURE) {
@@ -219,15 +239,6 @@ function saveSnip(baseDir = path.resolve('backend/cache'), videoId, userId, snip
   // Write image file atomically
   fs.writeFileSync(tempPath, imageBuffer);
   safeAtomicRename(tempPath, finalPath);
-
-  // Parse timestamps
-  let timestampSeconds = null;
-  if (typeof snipMeta.timestampSeconds === 'number' && !isNaN(snipMeta.timestampSeconds) && snipMeta.timestampSeconds >= 0) {
-    timestampSeconds = Math.round(snipMeta.timestampSeconds * 10) / 10;
-  } else if (typeof snipMeta.timestampSeconds === 'string') {
-    const parsedSec = parseFloat(snipMeta.timestampSeconds);
-    if (!isNaN(parsedSec) && parsedSec >= 0) timestampSeconds = Math.round(parsedSec * 10) / 10;
-  }
 
   const formattedTimestamp = snipMeta.formattedTimestamp || (timestampSeconds !== null ? formatSeconds(timestampSeconds) : null);
 
@@ -248,6 +259,7 @@ function saveSnip(baseDir = path.resolve('backend/cache'), videoId, userId, snip
     timestampSeconds,
     formattedTimestamp,
     filename,
+    imageHash,
     mimeType: validation.mimeType,
     sizeBytes: validation.sizeBytes,
     createdAt: new Date().toISOString()
@@ -268,7 +280,7 @@ function saveSnip(baseDir = path.resolve('backend/cache'), videoId, userId, snip
  * @param {string} snipId
  * @returns {{ deletedSnip: object, manifest: object }}
  */
-function deleteSnip(baseDir = path.resolve('backend/cache'), videoId, userId, snipId) {
+function deleteSnip(baseDir = storagePersistence.getStorageBaseDir(), videoId, userId, snipId) {
   if (!validateVideoId(videoId)) {
     throw new Error('Invalid videoId.');
   }
@@ -311,7 +323,7 @@ function deleteSnip(baseDir = path.resolve('backend/cache'), videoId, userId, sn
  * @param {object} analysis
  * @returns {object|null} Updated manifest
  */
-function updateSnipAnalysis(baseDir = path.resolve('backend/cache'), videoId, userId, snipId, analysis) {
+function updateSnipAnalysis(baseDir = storagePersistence.getStorageBaseDir(), videoId, userId, snipId, analysis) {
   if (!validateVideoId(videoId) || !validateSnipId(snipId)) {
     return null;
   }
@@ -330,7 +342,7 @@ function updateSnipAnalysis(baseDir = path.resolve('backend/cache'), videoId, us
 /**
  * Clears all snips for a given video and user.
  */
-function clearSnipCache(baseDir = path.resolve('backend/cache'), videoId, userId) {
+function clearSnipCache(baseDir = storagePersistence.getStorageBaseDir(), videoId, userId) {
   const dir = getSnipsCacheDir(baseDir, videoId, userId);
   if (fs.existsSync(dir)) {
     fs.rmSync(dir, { recursive: true, force: true });

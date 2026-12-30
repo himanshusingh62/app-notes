@@ -277,7 +277,7 @@ test('3.3 validateMathematicalNotation validates variables, unbalanced math, and
 
 // 4. Lecture Fidelity & Prompts (BFS/DFS Transcript Alignment, English & Hinglish, Summary Table)
 test('4.1 ChunkEngine & Server prompts enforce Lecture Fidelity, BFS/DFS table summary, and accuracy rules', () => {
-  assert.strictEqual(chunkEngine.PROMPT_VERSION, 'v4.0.0', 'PROMPT_VERSION must stay v4.0.0')
+  assert.strictEqual(chunkEngine.PROMPT_VERSION, 'v5.0.0', 'PROMPT_VERSION must reflect v5.0.0 prompt & cache bump')
 
   const enLang = chunkEngine.getLanguageInstructions('English')
   const hiLang = chunkEngine.getLanguageInstructions('Hinglish')

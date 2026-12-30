@@ -88,7 +88,7 @@ function isEligibleCacheFile(fileName) {
   if (lower.includes('.tmp_') || lower.endsWith('.bak')) return false;
 
   // STRICT PROTECTION: Eligible visual analysis cache files begin with 'snip_' or contain '_f'
-  return lower.startsWith('snip_') || /^[a-za-z0-9_-]+_f[0-9]+_/.test(fileName);
+  return lower.startsWith('snip_') || /^[a-zA-Z0-9_-]+_f[0-9]+_/.test(fileName);
 }
 
 /**

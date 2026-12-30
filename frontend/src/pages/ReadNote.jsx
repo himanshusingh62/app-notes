@@ -13,7 +13,7 @@ import {
 import { supabase } from '../services/supabase'
 import Navbar from '../components/Navbar'
 import StudyNotesViewer from '../components/StudyNotesViewer'
-import { extractYoutubeVideoId, getVideoVisualManifest, getSlideSyncManifest } from '../services/backend'
+import { extractYoutubeVideoId, getVideoVisualManifest, getSlideSyncManifest, getVisualKnowledgeManifest } from '../services/backend'
 import { Button } from '../components/ui/Button'
 import { Badge } from '../components/ui/Badge'
 import { LINKED_LIST_NOTE } from '../fixtures/linkedListNote'
@@ -27,6 +27,7 @@ export function ReadNote() {
   const [videoId, setVideoId] = useState(null)
   const [visualManifest, setVisualManifest] = useState(null)
   const [slideSyncManifest, setSlideSyncManifest] = useState(null)
+  const [visualKnowledgeManifest, setVisualKnowledgeManifest] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [isExpanded, setIsExpanded] = useState(true)
@@ -255,6 +256,14 @@ $$S(V) = \\mathcal{O}(|V|)$$
                   }
                 })
                 .catch(() => {})
+
+              getVisualKnowledgeManifest(extractedVid)
+                .then((vkManifest) => {
+                  if (isMounted && vkManifest) {
+                    setVisualKnowledgeManifest(vkManifest)
+                  }
+                })
+                .catch(() => {})
             }
           }
         }
@@ -414,6 +423,7 @@ $$S(V) = \\mathcal{O}(|V|)$$
                         videoId={videoId}
                         visualManifest={visualManifest}
                         slideSyncManifest={slideSyncManifest}
+                        visualKnowledgeManifest={visualKnowledgeManifest}
                       />
                     </div>
                   </div>

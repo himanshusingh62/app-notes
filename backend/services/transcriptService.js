@@ -292,20 +292,122 @@ function parseSubtitleTimestamp(rawTs) {
   return Number((hours * 3600 + minutes * 60 + seconds + millis / 1000).toFixed(3))
 }
 
+function decodeHtmlEntities(str) {
+  if (!str || typeof str !== 'string') return ''
+  return str
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/(?:&#39;|&#x27;|&apos;)/gi, "'")
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = parseInt(dec, 10)
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16)
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _
+    })
+    .replace(/&amp;/gi, '&')
+}
+
 function cleanSubtitleCueText(rawLines) {
-  const joined = rawLines.join(' ').trim()
+  const joined = (Array.isArray(rawLines) ? rawLines.join(' ') : String(rawLines || '')).trim()
   if (!joined) return ''
 
-  return joined
+  const cleaned = joined
     // Strip WebVTT inline timing tags <00:01:02.500> and styling cue tags <c>, <b>, <i>, <u>, <v Name>
     .replace(/<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}>/g, ' ')
     .replace(/<\/?(?:c|b|i|u|v|lang|ruby|rt)(?:[.\s][^>]*)?>/gi, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
+
+  return decodeHtmlEntities(cleaned)
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+/**
+ * Deduplicates overlapping rolling-ASR captions (e.g. YouTube VTT rolling windows
+ * where cue i+1 repeats the trailing phrase of cue i or emits exact consecutive repeats).
+ */
+function deduplicateRollingCaptions(segments) {
+  if (!Array.isArray(segments) || segments.length === 0) return []
+  const cleaned = []
+  let lastRawNorm = ''
+
+  for (const seg of segments) {
+    if (!seg || typeof seg.text !== 'string') continue
+    const text = cleanSubtitleCueText(seg.text)
+    if (!text) continue
+
+    const currNorm = text.toLowerCase()
+
+    if (cleaned.length === 0) {
+      cleaned.push({ ...seg, text })
+      lastRawNorm = currNorm
+      continue
+    }
+
+    const prev = cleaned[cleaned.length - 1]
+    const prevNorm = prev.text.toLowerCase()
+    const closeInTime =
+      typeof seg.start !== 'number' ||
+      typeof prev.start !== 'number' ||
+      (seg.start - prev.start) <= 8
+
+    // Exact consecutive duplicate (comparing both trimmed prev and previous raw cue text)
+    if (closeInTime && (currNorm === prevNorm || currNorm === lastRawNorm)) {
+      if (typeof seg.end === 'number' && (typeof prev.end !== 'number' || seg.end > prev.end)) {
+        prev.end = seg.end
+        prev.duration = Number(Math.max(0, prev.end - prev.start).toFixed(3))
+      }
+      lastRawNorm = currNorm
+      continue
+    }
+
+    // If current line fully extends previous line cleanly, trim rolling duplicate prefix
+    if (closeInTime && currNorm.startsWith(prevNorm + ' ')) {
+      const remainder = text.slice(prev.text.length).trim()
+      lastRawNorm = currNorm
+      if (!remainder) continue
+      cleaned.push({ ...seg, text: remainder })
+      continue
+    }
+
+    // If rolling window repeats earlier prefix followed by exact previous trimmed tail, skip duplicate
+    if (closeInTime && prevNorm.length >= 12 && currNorm.endsWith(' ' + prevNorm)) {
+      lastRawNorm = currNorm
+      continue
+    }
+
+    // Word-level suffix-to-prefix overlap trimming (requires >= 2 matching boundary words)
+    let trimmedText = text
+    if (closeInTime) {
+      const prevWords = prev.text.split(/\s+/)
+      const currWords = text.split(/\s+/)
+      const maxOverlap = Math.min(prevWords.length, currWords.length)
+      let overlapCount = 0
+      for (let k = maxOverlap; k >= 2; k--) {
+        const tail = prevWords.slice(prevWords.length - k).join(' ').toLowerCase()
+        const head = currWords.slice(0, k).join(' ').toLowerCase()
+        if (tail === head) {
+          overlapCount = k
+          break
+        }
+      }
+      if (overlapCount >= 2) {
+        trimmedText = currWords.slice(overlapCount).join(' ').trim()
+      }
+    }
+
+    lastRawNorm = currNorm
+    if (trimmedText) {
+      cleaned.push({ ...seg, text: trimmedText })
+    }
+  }
+
+  return cleaned
 }
 
 /**
@@ -372,7 +474,7 @@ function parseSrtOrVttContent(rawText, ext) {
     )
   }
 
-  return chunkEngine.parseTranscriptInput(rawSegments)
+  return chunkEngine.parseTranscriptInput(deduplicateRollingCaptions(rawSegments))
 }
 
 /**
@@ -713,10 +815,17 @@ async function fetchAutoTranscript(videoId, options = {}) {
       if (timerId) clearTimeout(timerId)
     }
 
-    const normalizedSegments = chunkEngine.normalizeTranscriptSegments(transcriptData)
+    const rawCleanedSegments = Array.isArray(transcriptData)
+      ? transcriptData.map((seg) =>
+          seg && typeof seg === 'object'
+            ? { ...seg, text: cleanSubtitleCueText(seg.text || '') }
+            : { text: cleanSubtitleCueText(seg || '') }
+        )
+      : []
+    const normalizedSegments = deduplicateRollingCaptions(chunkEngine.normalizeTranscriptSegments(rawCleanedSegments))
     const transcript = normalizedSegments.length > 0
       ? normalizedSegments.map((item) => item.text).join(' ')
-      : (transcriptData || []).map((item) => item.text).join(' ')
+      : ''
 
     if (!transcript.trim()) {
       const emptyErr = new Error('Transcript is empty.')
@@ -835,6 +944,9 @@ module.exports = {
   parseSubtitleTimestamp,
   parseSrtOrVttContent,
   parseSubtitleFileContent,
+  decodeHtmlEntities,
+  cleanSubtitleCueText,
+  deduplicateRollingCaptions,
   getCachedTranscriptRecord,
   saveCachedTranscriptRecord,
   setTranscriptFetcher,

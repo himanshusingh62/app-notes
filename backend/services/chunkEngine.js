@@ -4,7 +4,7 @@ const path = require('path');
 const codeVerifier = require('./codeVerifier');
 
 // --- SYSTEM CONSTANTS & CONFIGURATION ---
-const PROMPT_VERSION = 'v4.0.0';
+const PROMPT_VERSION = 'v5.0.0';
 const DEFAULT_GEMINI_CHUNK_SIZE = 45000;      // ~11,000 - 13,000 tokens for Gemini
 const DEFAULT_GEMINI_CHUNK_OVERLAP = 2500;    // ~600 tokens overlap
 const DEFAULT_OLLAMA_SUBCHUNK_SIZE = 5500;    // Conservative size: ~1,400 - 1,800 tokens input
@@ -167,6 +167,44 @@ function parseTranscriptInput(input) {
   };
 }
 
+function formatTimestampLabel(secondsInput) {
+  const safeSeconds = Math.max(0, Math.floor(Number(secondsInput) || 0));
+  const hrs = Math.floor(safeSeconds / 3600);
+  const mins = Math.floor((safeSeconds % 3600) / 60);
+  const secs = safeSeconds % 60;
+  if (hrs > 0) {
+    return `[${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}]`;
+  }
+  return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}]`;
+}
+
+/**
+ * Formats transcript segments into timestamp-anchored text (e.g. [04:15] ...)
+ * without altering raw segment character boundaries on `chunk.text`.
+ */
+function formatChunkWithTimestamps(segments, intervalSec = 35) {
+  if (!Array.isArray(segments) || segments.length === 0) return '';
+  const step = Math.max(10, Number(intervalSec) || 35);
+  const pieces = [];
+  let lastMarkerTime = -Infinity;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const segText = typeof seg?.text === 'string' ? seg.text.trim() : '';
+    if (!segText) continue;
+    const startSec = Number.isFinite(Number(seg.start)) ? Math.max(0, Number(seg.start)) : 0;
+
+    if (pieces.length === 0 || (startSec - lastMarkerTime) >= step) {
+      pieces.push(`${formatTimestampLabel(startSec)} ${segText}`);
+      lastMarkerTime = startSec;
+    } else {
+      pieces.push(segText);
+    }
+  }
+
+  return pieces.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 /**
  * Creates intelligent sequential chunks with semantic boundary detection and controlled overlap.
  * Guarantees 100% transcript coverage from index 0 to transcript.length with zero dropped segments.
@@ -186,6 +224,7 @@ function parseTranscriptInput(input) {
  *   start: number,
  *   end: number,
  *   text: string,
+ *   promptText?: string,
  *   length: number,
  *   isLast: boolean,
  *   timeStart: number|null,
@@ -276,13 +315,40 @@ function createIntelligentChunks(transcript, options = {}) {
       };
     }
 
-    // Edge-case fallback: locate nearest segment
+    // Edge-case fallback: locate nearest segment to the [startChar, endChar] window
+    const targetMid = (startChar + endChar) / 2;
+    let lo = 0;
+    let hi = mappedSegments.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const midCenter = (mappedSegments[mid].charStart + mappedSegments[mid].charEnd) / 2;
+      if (midCenter < targetMid) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    let nearest = mappedSegments[lo];
+    if (lo > 0) {
+      const prev = mappedSegments[lo - 1];
+      const prevDist = Math.abs(((prev.charStart + prev.charEnd) / 2) - targetMid);
+      const currDist = Math.abs(((nearest.charStart + nearest.charEnd) / 2) - targetMid);
+      if (prevDist < currDist) {
+        nearest = prev;
+      }
+    }
+    const cleanNearest = {
+      text: nearest.text,
+      start: nearest.start,
+      duration: nearest.duration,
+      end: nearest.end
+    };
     return {
-      timeStart: mappedSegments[0].start,
-      timeEnd: mappedSegments[mappedSegments.length - 1].end,
-      timeDuration: Number((mappedSegments[mappedSegments.length - 1].end - mappedSegments[0].start).toFixed(3)),
+      timeStart: cleanNearest.start,
+      timeEnd: cleanNearest.end,
+      timeDuration: Number((cleanNearest.end - cleanNearest.start).toFixed(3)),
       hasTimestamps: true,
-      segments: []
+      segments: [cleanNearest]
     };
   };
 
@@ -292,12 +358,16 @@ function createIntelligentChunks(transcript, options = {}) {
   // If text fits comfortably in a single chunk, return 1 chunk
   if (totalLength <= (chunkSize + overlap)) {
     const timeMeta = helperAttachTime(0, totalLength);
+    const anchoredPromptText = timeMeta.hasTimestamps && timeMeta.segments.length > 0
+      ? (formatChunkWithTimestamps(timeMeta.segments, opts.timestampIntervalSec || 35) || text)
+      : text;
     return [{
       index: 0,
       total: 1,
       start: 0,
       end: totalLength,
       text: text,
+      promptText: anchoredPromptText,
       length: totalLength,
       isLast: true,
       timeStart: timeMeta.timeStart,
@@ -378,12 +448,16 @@ function createIntelligentChunks(transcript, options = {}) {
   const total = rawChunks.length;
   return rawChunks.map((chunk, idx) => {
     const timeMeta = helperAttachTime(chunk.start, chunk.end);
+    const anchoredPromptText = timeMeta.hasTimestamps && timeMeta.segments.length > 0
+      ? (formatChunkWithTimestamps(timeMeta.segments, opts.timestampIntervalSec || 35) || chunk.text)
+      : chunk.text;
     return {
       index: idx,
       total: total,
       start: chunk.start,
       end: chunk.end,
       text: chunk.text,
+      promptText: anchoredPromptText,
       length: chunk.text.length,
       isLast: idx === total - 1,
       timeStart: timeMeta.timeStart,
@@ -527,7 +601,7 @@ function getCacheDirPath(baseDir = path.join(__dirname, '../cache')) {
  * Loads a chunk summary from disk cache if present and valid.
  * Guarantees incomplete, failed, or malformed entries are never accepted.
  */
-function getChunkCache(baseDir, videoId, cacheKey) {
+function getChunkCache(baseDir, videoId, cacheKey, expectedPromptVersion = null) {
   try {
     const chunksDir = getCacheDirPath(baseDir);
     const videoDir = path.join(chunksDir, String(videoId).replace(/[^a-zA-Z0-9_-]/g, '_'));
@@ -540,13 +614,15 @@ function getChunkCache(baseDir, videoId, cacheKey) {
     const raw = fs.readFileSync(filePath, 'utf-8');
     const parsed = JSON.parse(raw);
 
-    // Strict validation: must be 'completed', have valid summary string, and match cacheKey
+    // Strict validation: must be 'completed', have valid summary string, match cacheKey,
+    // and match expectedPromptVersion when enforced
     if (
       parsed &&
       parsed.status === 'completed' &&
       typeof parsed.summary === 'string' &&
       parsed.summary.trim().length > 0 &&
-      parsed.cacheKey === cacheKey
+      parsed.cacheKey === cacheKey &&
+      (!expectedPromptVersion || !parsed.promptVersion || parsed.promptVersion === expectedPromptVersion)
     ) {
       return parsed;
     }
@@ -663,16 +739,42 @@ function saveVideoManifest(baseDir, videoId, manifestData) {
  * Safely clears or invalidates cached chunks and manifest for a given videoId
  * (Used when transcript content changes for the same video ID).
  */
-function clearVideoCache(baseDir, videoId) {
+function clearVideoCache(baseDir, videoId, userId = null) {
   try {
     const chunksDir = getCacheDirPath(baseDir);
-    const videoDir = path.join(chunksDir, String(videoId).replace(/[^a-zA-Z0-9_-]/g, '_'));
+    const safeVid = String(videoId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+    if (!safeVid) return false;
 
+    let cleared = false;
+    if (userId) {
+      const prefix = `${String(userId).replace(/[^a-zA-Z0-9_-]/g, '_')}__${safeVid}`;
+      const entries = fs.existsSync(chunksDir) ? fs.readdirSync(chunksDir) : [];
+      for (const entry of entries) {
+        if (entry === prefix || entry.startsWith(`${prefix}__`)) {
+          fs.rmSync(path.join(chunksDir, entry), { recursive: true, force: true });
+          cleared = true;
+        }
+      }
+      return cleared;
+    }
+
+    const videoDir = path.join(chunksDir, safeVid);
     if (fs.existsSync(videoDir)) {
       fs.rmSync(videoDir, { recursive: true, force: true });
-      return true;
+      cleared = true;
     }
-    return false;
+    const entries = fs.existsSync(chunksDir) ? fs.readdirSync(chunksDir) : [];
+    for (const entry of entries) {
+      if (
+        entry.startsWith(`${safeVid}__`) ||
+        entry.endsWith(`__${safeVid}`) ||
+        entry.includes(`__${safeVid}__`)
+      ) {
+        fs.rmSync(path.join(chunksDir, entry), { recursive: true, force: true });
+        cleared = true;
+      }
+    }
+    return cleared;
   } catch (err) {
     console.warn(`[ChunkEngine] Error clearing cache for ${videoId}:`, err.message);
     return false;
@@ -853,27 +955,60 @@ function analyzeSourceSubjectProfile({ title = '', text = '' } = {}) {
     /\b(?:complex number|argand|parabola|ellipse|hyperbola|laplace transform|fourier)\b/
   ]);
 
-  // Strict CS / programming signals (avoid ambiguous English/science words like "class", "function", "node")
-  const explicitProgrammingLangSignals = countMatches([
-    /\bjava\b/,
-    /\bpython\b(?!.*\b(?:snake|serpent|species)\b)/,
-    /\bc\+\+\b|\bjavascript\b|\btypescript\b|\bkotlin\b|\brust\b|\bswift\b|\bsql\b/,
+  const historyScore = countMatches([
+    /\bhistor(?:y|ical|ian|ians)\b/,
+    /\b(?:ancient|medieval|modern)\s+(?:india|world|europe|china|history)\b/,
+    /\b(?:dynasty|empire|kingdom|sultanate|mughal|maurya|gupta|harappan|indus valley|mesopotamia)\b/,
+    /\b(?:treaty|war|battle|rebellion|revolution|independence|colonial(?:ism)?|imperialism|renaissance)\b/,
+    /\b(?:constitutional|nationalist|civil disobedience|non[- ]cooperation|cold war|world war)\b/,
+    /\b(?:chronolog(?:y|ical)|timeline|century|\bbce\b|\bce\b|causes and consequences|archaeolog(?:y|ical))\b/
+  ]);
+
+  const geographyScore = countMatches([
+    /\bgeograph(?:y|ical|er)\b/,
+    /\b(?:plate tectonics|continental drift|earthquake|volcano|tsunami|lithosphere|mantle)\b/,
+    /\b(?:monsoon|cyclone|anticyclone|atmosphere|troposphere|climate|biome|precipitation|isobar|isotherm)\b/,
+    /\b(?:topography|glacier|watershed|river basin|alluvial|delta|erosion|weathering|landform)\b/,
+    /\b(?:latitude|longitude|equator|tropic of cancer|hemisphere|cartography|map projection|contour line)\b/,
+    /\b(?:soil profile|population density|urbanization|mineral belt|ocean current)\b/
+  ]);
+
+  // Strict CS / programming signals (avoid ambiguous English/science words like "rust", "swift", "class", "function", "heap")
+  const programmingSyntaxSignals = countMatches([
     /\bpublic\s+static\s+void\b|\bsystem\.out\.print(?:ln)?\b/,
     /\bdef\s+[a-z_]\w*\s*\([^)]*\)\s*:/,
     /\b(?:arraylist|hashmap|linkedlist|collections\.deque|deque\(\)|import\s+java\.)\b/,
-    /\b(?:coding|programming|programmer|source code|compiler|debugging|syntax error)\b/
+    /\b(?:source code|compiler|debugging|syntax error)\b/
   ]);
+
+  const programmingLangKeywords = countMatches([
+    /\bjava\b/,
+    /\bpython\b(?!.*\b(?:snake|serpent|species)\b)/,
+    /\bc\+\+\b|\bjavascript\b|\btypescript\b|\bkotlin\b|\bsql\b/,
+    /\b(?:rust\s+(?:programming|language|code|compiler|crate|cargo)|cargo\s+build)\b/,
+    /\b(?:swift\s+(?:programming|language|code|ui|xcode)|swiftui)\b/,
+    /(?<!\bno\s)(?<!\bwithout\s)(?<!\bnot\s)\b(?:coding|programming|programmer)\b/
+  ]);
+
+  const explicitProgrammingLangSignals = programmingSyntaxSignals + programmingLangKeywords;
 
   const csAlgorithmSignals = countMatches([
     /\b(?:breadth[- ]first|depth[- ]first|\bbfs\b|\bdfs\b|dijkstra|bellman[- ]ford|kruskal|prim'?s?)\b/,
-    /\b(?:data structure(?:s)?|linked list|binary tree|binary search tree|heap|trie)\b/,
+    /\b(?:data structure(?:s)?|linked list|binary tree|binary search tree|binary heap|min[- ]heap|max[- ]heap|heap sort|trie)\b/,
     /\b(?:adjacency list|adjacency matrix|spanning tree|cross edge|back edge|visited array)\b/,
     /\b(?:time complexity|space complexity|asymptotic|big[- ]?o|recursion|dynamic programming)\b/,
     /\b(?:object[- ]oriented|polymorphism|encapsulation|inheritance|multithreading)\b/
   ]);
 
   const programmingScore = explicitProgrammingLangSignals * 2 + csAlgorithmSignals;
-  const maxStemNonCsScore = Math.max(chemistryScore, biologyScore, physicsScore, mathematicsScore);
+  const maxNonCsScore = Math.max(
+    chemistryScore,
+    biologyScore,
+    physicsScore,
+    mathematicsScore,
+    historyScore,
+    geographyScore
+  );
 
   let domain = 'general';
   const domainScores = [
@@ -881,21 +1016,37 @@ function analyzeSourceSubjectProfile({ title = '', text = '' } = {}) {
     ['biology', biologyScore],
     ['physics', physicsScore],
     ['mathematics', mathematicsScore],
-    ['computer_science', programmingScore]
+    ['computer_science', programmingScore],
+    ['history', historyScore],
+    ['geography', geographyScore]
   ].sort((a, b) => b[1] - a[1]);
 
-  if (domainScores[0][1] > 0) {
+  const topScore = domainScores[0][1];
+  if (topScore > 0) {
     domain = domainScores[0][0];
   }
 
-  // Programming code is allowed ONLY when programming/CS implementation is genuinely part of the source
+  // Detect mixed-subject lectures when secondary disciplines have clear multi-signal presence
+  const detectedDomains = topScore > 0
+    ? domainScores
+        .filter(([name, score]) => name === domain || (score >= 2 && score >= Math.ceil(topScore * 0.4)))
+        .map(([name]) => name)
+    : ['general'];
+  const secondaryDomains = detectedDomains.slice(1);
+  const isMixedSubject = secondaryDomains.length > 0;
+
+  // Programming code is allowed ONLY when programming/CS implementation is genuinely part of the source;
+  // passing language mentions (e.g. a Chemistry/Physics analogy) must not override a stronger non-CS domain.
   const allowProgrammingCode =
-    explicitProgrammingLangSignals > 0 ||
     (domain === 'computer_science' && programmingScore >= 2) ||
-    (programmingScore >= 2 && programmingScore >= maxStemNonCsScore);
+    programmingSyntaxSignals > 0 ||
+    (programmingScore >= 3 && programmingScore > maxNonCsScore);
 
   return {
     domain,
+    detectedDomains,
+    secondaryDomains,
+    isMixedSubject,
     allowProgrammingCode,
     isProgramming: allowProgrammingCode,
     isStemScienceOrMath: domain === 'chemistry' || domain === 'biology' || domain === 'physics' || domain === 'mathematics',
@@ -904,46 +1055,73 @@ function analyzeSourceSubjectProfile({ title = '', text = '' } = {}) {
       biology: biologyScore,
       physics: physicsScore,
       mathematics: mathematicsScore,
-      programming: programmingScore
+      computer_science: programmingScore,
+      programming: programmingScore,
+      history: historyScore,
+      geography: geographyScore
     }
   };
 }
 
 /**
- * Generates strict, subject-aware guidance so prompts match the actual lecture discipline
- * and never force programming code or examples into non-programming topics.
+ * Generates strict, subject-aware guidance so prompts match the actual lecture discipline(s)
+ * and never force programming code, diagrams, or single-subject templates where irrelevant.
  */
 function buildSubjectGuidanceBlock(subjectProfile = null) {
-  const profile = subjectProfile || { domain: 'general', allowProgrammingCode: false };
+  const profile = subjectProfile || {
+    domain: 'general',
+    detectedDomains: ['general'],
+    secondaryDomains: [],
+    isMixedSubject: false,
+    allowProgrammingCode: false
+  };
+  const detected = Array.isArray(profile.detectedDomains) && profile.detectedDomains.length > 0
+    ? profile.detectedDomains
+    : [profile.domain || 'general'];
+
   const strictCodeBan = profile.allowProgrammingCode
     ? `CODE ELIGIBILITY (SOURCE CONTAINS PROGRAMMING/CS):
-- Include programming code ONLY where programming or algorithmic implementation is genuinely taught or needed for the CS topic.
-- Use the language taught by the instructor (do NOT add random unrelated languages).
-- Keep any [AI Supplementary Explanation] brief (1-2 paragraphs max) and NEVER force an artificial example into every topic.`
+- Include programming code ONLY in topics where the teacher explicitly demonstrates code or algorithmic implementation.
+- Use ONLY the programming language taught by the instructor (do NOT add random unrelated languages or software classes into non-coding concepts).
+- Never force code, diagrams, or [AI-Generated Example] blocks where none are taught or helpful.`
     : `STRICT NON-PROGRAMMING SUBJECT POLICY (ZERO IRRELEVANT CODE):
-- Detected Lecture Subject Domain: ${profile.domain.toUpperCase()}. Programming is NOT taught in this source lecture.
-- STRICTLY PROHIBITED: Do NOT generate Java, Python, C++, JavaScript, pseudocode classes, simulations, or software implementations (even inside [AI Supplementary Explanation] or [AI-Generated Example]).
-- NEVER force an [AI-Generated Example] or supplementary clarification into every topic. Add [AI Supplementary Explanation] ONLY when a lecture step genuinely lacks background context, and omit examples completely unless domain-authentic and directly helpful.`;
+- Detected Lecture Subject Domain: ${detected.map((d) => d.toUpperCase()).join(' + ')}. Programming is NOT taught in this source lecture.
+- STRICTLY PROHIBITED: Do NOT generate Java, Python, C++, JavaScript, SQL, pseudocode classes, simulations, or software implementations (even inside [AI Supplementary Explanation] or [AI-Generated Example]).
+- NEVER force an [AI-Generated Example], diagram, graph, table, or code where not relevant to the teacher's explanation. Add [AI Supplementary Explanation] ONLY when genuinely needed, grounded in the actual lecture transcript and available visual evidence.`;
 
   const domainPreferences = {
     chemistry: `CHEMISTRY SUBJECT PREFERENCES:
-- Prefer chemical formulas and LaTeX notation ($\\text{C}_5\\text{H}_{10}\\text{O}_5$, structural bonds, charges, stereochemistry like D/L and $\\alpha$/$\\beta$ anomers).
-- Present balanced chemical equations, reaction mechanisms, functional group transformations, bonding diagrams/electron-dot concepts, and molecular comparisons (e.g., DNA vs. RNA, amylose vs. amylopectin, nucleoside vs. nucleotide) in clean Markdown tables or domain-accurate Mermaid chemical/structural flow diagrams.
-- Explain real chemical structure (ring geometry, peptide bonds, glycosidic/phosphodiester linkages, hydrogen bonding) rather than software models.`,
+- Focus on chemical equations, balanced reactions, reaction mechanisms, functional groups, molecular structures, stereochemistry (e.g., D/L, $\\alpha$/$\\beta$ anomers), and LaTeX notation ($\\text{C}_5\\text{H}_{10}\\text{O}_5$).
+- Use molecular comparisons and structural/reaction diagrams ONLY where genuinely relevant to explain bonding, pathways, or compounds taught in the lecture. Zero unrelated Python/Java code.`,
     biology: `BIOLOGY SUBJECT PREFERENCES:
-- Prefer biological pathways, cellular/physiological processes, structural hierarchies, and labelled Mermaid cycle/process diagrams.
-- Present macromolecular/organelle/physiological comparisons in clean Markdown tables and explain mechanisms using real biological terminology.`,
+- Focus on accurate biological terminology, labelled structures, physiological/metabolic pathways, biological cycles, and functional comparisons.
+- Include labelled cycle/process diagrams ONLY where structural relationships or cycles are actually taught.`,
     physics: `PHYSICS SUBJECT PREFERENCES:
-- Prefer physical laws, clean LaTeX equations and step-by-step derivations, SI units, vector/coordinate relationships, conceptual graphs/ray or circuit diagrams, and worked numerical examples with explicit units.`,
+- Focus on physical laws, exact LaTeX formulas, step-by-step derivations, SI units, vector/coordinate meanings, worked numerical solutions, and graphs or ray/circuit/force diagrams where taught.`,
     mathematics: `MATHEMATICS SUBJECT PREFERENCES:
-- Prefer formal definitions, theorems, step-by-step LaTeX derivations and proofs, boundary/domain conditions, function/curve behavior graphs, and worked numerical/algebraic examples.`,
+- Focus on precise definitions, formal proofs, theorems, equations, boundary/domain conditions, function/curve behavior graphs (when curve sketching or function plots are discussed), and worked algebraic/numerical examples.`,
     computer_science: `COMPUTER SCIENCE / PROGRAMMING PREFERENCES:
-- Explain algorithmic logic, dry-run state traces, complexity bounds, and complete code implementations strictly matching the lecture's language and taught problem.`,
+- Focus on algorithmic logic, dry-run state traces, complexity bounds, relevant lecture-taught programming code, and verified/traced expected outputs.
+- Use flowcharts or graph/tree diagrams ONLY when explaining control flow, architectures, or data structures taught in the lecture.`,
+    history: `HISTORY SUBJECT PREFERENCES:
+- Focus on chronological timelines, verified dates/periods, historical events, key figures/movements/treaties, and clear cause-and-consequence relationships grounded in the lecture.
+- Prefer chronological timeline tables or structured cause/consequence comparisons when helpful; never force science graphs or programming code.`,
+    geography: `GEOGRAPHY SUBJECT PREFERENCES:
+- Focus on spatial patterns/map regions, physical and human geographical processes (e.g., tectonics, monsoon, landforms, climate, demographics), cross-section/cycle explanations, and graphs/tables when data or cycles are taught. Never inject programming code.`,
     general: `SUBJECT-FAITHFUL CONTENT PREFERENCES:
-- Keep all explanations, comparisons, diagrams, and optional clarifications strictly faithful to the lecture's own academic discipline. Do NOT introduce programming code or simulations unless coding is explicitly taught in the source.`
+- Keep all explanations, terminology, and optional visuals strictly faithful to the lecture's own discipline. Rely on the actual transcript and available visual evidence without forcing code, diagrams, or unrelated templates.`
   };
 
-  return `${strictCodeBan}\n\n${domainPreferences[profile.domain] || domainPreferences.general}`;
+  const primaryBlock = domainPreferences[profile.domain] || domainPreferences.general;
+  const secondaryBlocks = (profile.secondaryDomains || [])
+    .filter((d) => d !== profile.domain && domainPreferences[d])
+    .map((d) => domainPreferences[d]);
+
+  const mixedNotice = profile.isMixedSubject
+    ? `\nMIXED-SUBJECT LECTURE GUIDANCE:\n- This lecture spans multiple disciplines (${detected.join(' + ')}). Do NOT force a single-subject template; apply each subject's conventions naturally to the parts of the lecture where that topic belongs, keeping non-programming topics free of unrelated code.\n`
+    : '';
+
+  return `${strictCodeBan}${mixedNotice}\n${[primaryBlock, ...secondaryBlocks].join('\n\n')}`;
 }
 
 /**
@@ -966,12 +1144,12 @@ function getLanguageInstructions(language = 'english', options = {}) {
     : `7. CODE IMPLEMENTATIONS (ONLY WHEN EXPLICITLY TAUGHT): Generate programming code blocks ONLY when programming is explicitly taught in the lecture, the source contains relevant code examples, or the topic genuinely requires executable code. Strictly DO NOT invent Java, Python, or programming simulations for Chemistry, Biology, Physics, Mathematics, or non-programming subjects. When code IS explicitly taught, provide complete, syntactically correct code blocks with language tags (e.g., \`\`\`java, \`\`\`python), explicit assignment operators (\`=\`), matching adjacency lists where graph traversals are taught, and step-traced output comments (\`// Expected Output:\` or \`# Expected Output:\`) without truncating (\`// ...\`).`;
 
   const diagramRule = (allowProgrammingCode === false)
-    ? `8. DIAGRAMS & VISUALS (SUBJECT-APPROPRIATE): Include Mermaid diagrams (\`\`\`mermaid\\n%% title: <Descriptive Title>\\nflowchart TD\\n...\\n\`\`\`) ONLY when structural/reaction/process relationships are explicitly supported by the lecture and no original slide visual exists. For Chemistry/Biology show bonding hierarchies, reaction pathways, functional classifications, or biological processes (never programming classes). For Physics/Math show system states, force/circuit flows, or derivation steps. Never include video timestamps or UI labels in diagrams.`
-    : `8. DIAGRAMS & TOPOLOGIES: Use valid Mermaid syntax (\`\`\`mermaid\\n%% title: <Descriptive Title>\\ngraph TD\\n...\\n\`\`\`) ONLY when structural/process relationships are explicitly supported in the transcript and no original slide visual exists. For Chemistry/Biology/Physics/Math represent molecular structures, reaction mechanisms, biological processes, or system states—never code classes. When graph/tree traversal algorithms are taught, use circular nodes (\`1((1))\`) and undirected edges (\`---\`) for undirected graphs/trees (reserve boxes \`[...]\` and \`-->\` for directed graphs/flowcharts), and for BFS/DFS Spanning Trees show dotted Cross Edges (\`-.-|Cross Edge|\`) and dotted Back Edges (\`-.->|Back Edge|\`) distinct from solid tree edges (\`---\`). Never include video timestamps or UI labels in diagrams, and never claim an AI diagram is the teacher's drawing.`;
+    ? `8. DIAGRAMS & VISUALS (ONLY WHEN RELEVANT): Include a Mermaid diagram (\`\`\`mermaid\\n%% title: <Descriptive Title>\\nflowchart TD\\n...\\n\`\`\`) ONLY when structural, reaction, spatial, chronological, or biological process relationships are genuinely helpful and supported by the lecture transcript or available visual evidence (skip diagrams completely if not relevant). Never invent unsupported graphs or include timestamps/UI labels in diagrams.`
+    : `8. DIAGRAMS & TOPOLOGIES (ONLY WHEN RELEVANT): Use valid Mermaid syntax (\`\`\`mermaid\\n%% title: <Descriptive Title>\\ngraph TD\\n...\\n\`\`\`) ONLY when structural, algorithmic, or domain process relationships are explicitly supported by the transcript or visual evidence (do NOT force diagrams on purely descriptive sections). When graph/tree traversal algorithms are taught, use circular nodes (\`1((1))\`) and undirected edges (\`---\`) for undirected graphs/trees (reserve boxes \`[...]\` and \`-->\` for directed graphs/flowcharts), and for BFS/DFS Spanning Trees show dotted Cross Edges (\`-.-|Cross Edge|\`) and dotted Back Edges (\`-.->|Back Edge|\`) distinct from solid tree edges (\`---\`). Never include video timestamps or UI labels in diagrams, and never claim an AI diagram is the teacher's drawing.`;
 
   const tablesRule = (allowProgrammingCode === false)
-    ? `9. TABLES & STRUCTURED COMPARISONS: Use clean Markdown tables to compare molecules, functional groups, reactions, biological structures, physical laws, or multi-step derivations/numerical data taught in the lecture. Ensure well-formed \`**bold**\` Markdown without stray asterisks (\`*:\`).`
-    : `9. TABLES & STRUCTURED TRACES: Represent lecture dry runs, algorithm steps, molecular/process comparisons, or experimental cases in clean Markdown tables. Wrap short state/sequence expressions in backticks where helpful and ensure well-formed \`**bold**\` Markdown without stray asterisks (\`*:\`).`;
+    ? `9. TABLES & COMPARISONS (ONLY WHEN RELEVANT): Use clean Markdown tables ONLY when comparing concepts, compounds, reactions, historical events/timelines, geographical regions, biological structures, or derivation/numerical cases taught in the lecture (do NOT invent forced tables). Ensure well-formed \`**bold**\` Markdown without stray asterisks (\`*:\`).`
+    : `9. TABLES & STRUCTURED TRACES (ONLY WHEN RELEVANT): Use clean Markdown tables for lecture dry runs, algorithm comparisons, or multi-case comparisons taught in the source (do NOT force tables where nothing is compared). Wrap short state/sequence expressions in backticks where helpful and ensure well-formed \`**bold**\` Markdown without stray asterisks (\`*:\`).`;
 
   if (isHinglish) {
     return {
@@ -1036,16 +1214,16 @@ function buildChunkExtractionPrompt(chunkText, chunkIndex, totalChunks, previous
   const subjectBlock = buildSubjectGuidanceBlock(subjectProfile);
 
   const fidelityLine = subjectProfile.allowProgrammingCode
-    ? '- Prioritize actual teacher explanations, board work, dry runs, exact traversal/execution sequences, and classroom ordering. When graph/adjacency dry runs are taught, keep neighbor ordering consistent.'
-    : '- Prioritize actual teacher explanations, board diagrams, chemical/molecular structures, equations, derivations, biological processes, and classroom sequence exactly as taught.';
+    ? '- Prioritize actual teacher explanations, board work, dry runs, exact traversal/execution sequences, and classroom ordering based on the transcript and any available visual evidence. When graph/adjacency dry runs are taught, keep neighbor ordering consistent.'
+    : '- Prioritize actual teacher explanations, board/slide work, timelines, geographical processes, chemical/molecular structures, equations, derivations, biological cycles, and classroom sequence based strictly on the transcript and any available visual evidence.';
 
   const examplesLine = subjectProfile.allowProgrammingCode
     ? '[EXAMPLES]: List all practical examples, numerical problems, worked problems, or lecture-taught code snippets (one per line, or "None"; do not invent code if none was taught)'
-    : '[EXAMPLES]: List all worked examples, chemical reactions, structural demonstrations, or numerical problems taught in the lecture (one per line, or "None"; never invent programming code)';
+    : '[EXAMPLES]: List all worked examples, historical/geographical cases, chemical reactions, structural demonstrations, or numerical problems taught in the lecture (one per line, or "None"; never invent programming code)';
 
   const subtopicAssets = subjectProfile.allowProgrammingCode
-    ? '(Explain the concept thoroughly in natural paragraphs. Include the instructor\'s intuition, formulas, tables, diagrams, or lecture-relevant code blocks where applicable).'
-    : '(Explain the concept thoroughly in natural paragraphs. Include the instructor\'s intuition, formulas/equations, structural or process diagrams, tables, or worked numericals where applicable — zero programming code).';
+    ? '(Explain the concept thoroughly in natural paragraphs grounded in the transcript/visuals. Include formulas, tables, diagrams, or lecture-taught code blocks ONLY where relevant — never force unused artifacts).'
+    : '(Explain the concept thoroughly in natural paragraphs grounded in the transcript/visuals. Include subject-appropriate formulas, timelines, geographical processes, structural/process diagrams, tables, or worked examples ONLY where relevant — zero unrelated programming code).';
 
   return `You are an elite academic educator and master student creating a comprehensive Chapter Dossier for Chapter ${chunkIndex + 1} of ${totalChunks} of an academic lecture${videoTitle ? ` ("${videoTitle}")` : ''}.
 
@@ -1062,6 +1240,7 @@ ${fidelityLine}
 - If and ONLY if an incomplete lecture point genuinely needs brief background clarification, keep it concise (at most 1–2 paragraphs), clearly label it as [AI Supplementary Explanation], and stay 100% inside the lecture's own subject (never introduce programming code into non-programming subjects).
 - NEVER force an example into every supplementary explanation or topic. Include [AI-Generated Example] ONLY when strictly helpful and faithful to the subject (e.g., chemical structure/equation for Chemistry, biological pathway for Biology, worked numerical/derivation for Physics/Math).
 - ZERO FABRICATION: Never claim an AI-generated example or diagram was demonstrated by the teacher. Never invent missing lecture facts.
+- TIMESTAMP ANCHORS: Whenever [MM:SS] or [HH:MM:SS] markers appear in the transcript below, preserve accurate [MM:SS] citations next to major section/subtopic headings or key examples so students can jump back to the exact lecture moment.${previousTopicContext && String(previousTopicContext).trim() ? `\n\nCONTINUITY FROM PREVIOUS CHAPTER:\nThe immediately preceding chapter covered: ${String(previousTopicContext).trim()}.\nConnect continuing derivations, reactions, proofs, or algorithms smoothly without skipping foundational definitions or repeating earlier chapters verbatim.` : ''}
 
 STRUCTURE & FORMAT OF OUTPUT:
 Provide your response with two clearly labeled parts:
@@ -1113,9 +1292,9 @@ function buildMasterSynthesisPrompt(combinedChunkSummaries, videoTitle = 'Lectur
     ? '(Stitch together ALL chapter subtopics sequentially in chronological order. Preserve all subtopics, detailed paragraphs, formulas, diagrams, tables, examples, and lecture-taught code blocks).'
     : '(Stitch together ALL chapter subtopics sequentially in chronological order. Preserve all subtopics, detailed paragraphs, chemical/mathematical formulas, diagrams, tables, and worked examples without adding programming code).';
 
-  const summaryTableGuidance = subjectProfile.domain === 'computer_science'
+  const summaryTableGuidance = subjectProfile.domain === 'computer_science' && !subjectProfile.isMixedSubject
     ? 'When multiple algorithms or strategies are compared in the lecture (such as BFS vs. DFS), replace repetitive prose with a concise Markdown comparison table covering Data Structures, Tree Traversal Equivalents, Edge Classifications (e.g., Cross Edges vs. Back Edges), Backtracking / Expansion Behavior, and Time & Space Complexity ($\\mathcal{O}(V+E)$ vs. $\\mathcal{O}(V)$ sparse vs. $\\mathcal{O}(V^2)$ matrix/dense), followed by brief non-repetitive exam revision takeaways.'
-    : 'When multiple concepts, classes of compounds, reactions, biological processes, physical laws, or theorems are compared in the lecture, include a concise Markdown comparison table tailored strictly to this subject (properties, structures/equations, mechanisms, and key distinctions), followed by brief high-yield exam revision takeaways. Do NOT insert unrelated CS complexity or programming tables.';
+    : 'When multiple concepts, compounds, reactions, biological processes, physical laws, theorems, historical events/timelines, geographical regions, or mixed-discipline frameworks are compared in the lecture, include a concise Markdown comparison table tailored strictly to the taught subject(s) (do NOT invent a forced table if nothing is compared and do NOT insert unrelated CS complexity or programming tables), followed by brief high-yield exam revision takeaways.';
 
   return `You are a master academic editor and educator compiling definitive, university-grade study notes by assembling sequentially extracted lecture chapter dossiers.
 
@@ -1390,6 +1569,31 @@ function splitByTopLevelCommas(inputStr) {
 }
 
 /**
+ * Returns true only when an extracted inventory item is an actual "none"/"N/A" placeholder
+ * rather than a valid technical term containing the substring "none" (e.g. "Nonelectrolyte").
+ */
+function isNonePlaceholder(item) {
+  if (!item || typeof item !== 'string') return true;
+  const normalized = item
+    .replace(/^[*_`\[\s\-•.]+|[*_`\]\s.]+$/g, '')
+    .trim()
+    .toLowerCase();
+  if (!normalized) return true;
+
+  const placeholderRegex = /^(?:none|n\/?a|nil|nothing|null|not\s+(?:applicable|mentioned|taught|present|available|specified)|no\s+(?:definitions?|formulas?|examples?|topics?))(?:\s+(?:mentioned|taught|present|applicable|found|explicitly|given|available|here))?$/;
+  if (placeholderRegex.test(normalized)) return true;
+
+  // Also check if a "Label: None" item has an empty/none body
+  const colonIdx = normalized.indexOf(':');
+  if (colonIdx !== -1) {
+    const body = normalized.slice(colonIdx + 1).replace(/^[*_`\[\s\-•.]+|[*_`\]\s.]+$/g, '').trim();
+    if (!body || placeholderRegex.test(body)) return true;
+  }
+
+  return false;
+}
+
+/**
  * Extracts structured inventory metadata from a chunk extraction output.
  */
 function extractInventoryFromSummary(rawText) {
@@ -1403,36 +1607,75 @@ function extractInventoryFromSummary(rawText) {
 
   if (!rawText) return result;
 
-  const inventoryMatch = rawText.match(/=== INVENTORY ===([\s\S]*?)=== SECTION_NOTES ===/);
-  const notesMatch = rawText.match(/=== SECTION_NOTES ===([\s\S]*)$/);
+  const inventoryMatch = rawText.match(/===\s*INVENTORY\s*===([\s\S]*?)(?====\s*SECTION_NOTES\s*===|$)/i);
+  const notesMatch = rawText.match(/===\s*SECTION_NOTES\s*===([\s\S]*)$/i);
 
-  result.sectionNotes = notesMatch ? notesMatch[1].trim() : rawText.trim();
+  if (notesMatch) {
+    result.sectionNotes = notesMatch[1].trim();
+  } else if (inventoryMatch) {
+    // Strip leaked === INVENTORY === metadata when === SECTION_NOTES === marker was omitted
+    const afterInventory = rawText.slice(inventoryMatch.index + inventoryMatch[0].length).trim();
+    if (afterInventory) {
+      result.sectionNotes = afterInventory;
+    } else {
+      const headingInBody = rawText.search(/\n#{1,3}\s+/);
+      result.sectionNotes = headingInBody !== -1 ? rawText.slice(headingInBody).trim() : '';
+    }
+  } else {
+    result.sectionNotes = rawText.trim();
+  }
 
   if (inventoryMatch) {
-    const invText = inventoryMatch[1];
-    
-    // Extract topics respecting nested parentheses and commas
-    const topicsLine = invText.match(/\[TOPICS\]:\s*([^\n]+)/i);
-    if (topicsLine) {
-      result.topics = splitByTopLevelCommas(topicsLine[1]);
+    let invText = inventoryMatch[1];
+    // If === SECTION_NOTES === was omitted and markdown headings follow inventory tags, bound invText before the heading
+    if (!notesMatch) {
+      const headingIdx = invText.search(/\n#{1,3}\s+/);
+      if (headingIdx !== -1) {
+        if (!result.sectionNotes) {
+          result.sectionNotes = invText.slice(headingIdx).trim();
+        }
+        invText = invText.slice(0, headingIdx);
+      }
     }
 
+    // Extract topics (supports both comma-separated and multi-line bulleted lists)
+    const topicsMatch = invText.match(/\[TOPICS\]:\s*([\s\S]*?)(?=\n\s*\[(?:DEFINITIONS|FORMULAS|EXAMPLES)\]:|$)/i);
+    if (topicsMatch) {
+      const rawTopics = [];
+      for (const line of topicsMatch[1].split('\n')) {
+        const cleanedLine = line.replace(/^[•\-\*]|\d+\.\s*/, '').trim();
+        if (!cleanedLine) continue;
+        for (const tok of splitByTopLevelCommas(cleanedLine)) {
+          if (!isNonePlaceholder(tok)) {
+            rawTopics.push(tok);
+          }
+        }
+      }
+      result.topics = rawTopics;
+    }
+
+    const parseInvLines = (blockText) =>
+      blockText
+        .split('\n')
+        .map(line => line.replace(/^[•\-\*]\s*/, '').trim())
+        .filter(line => !isNonePlaceholder(line));
+
     // Extract definitions
-    const defsMatch = invText.match(/\[DEFINITIONS\]:\s*([\s\S]*?)(?=\[FORMULAS\]|\[EXAMPLES\]|$)/i);
+    const defsMatch = invText.match(/\[DEFINITIONS\]:\s*([\s\S]*?)(?=\[FORMULAS\]:|\[EXAMPLES\]:|$)/i);
     if (defsMatch) {
-      result.definitions = defsMatch[1].split('\n').map(d => d.replace(/^[•\-\*]\s*/, '').trim()).filter(d => d && !d.toLowerCase().includes('none'));
+      result.definitions = parseInvLines(defsMatch[1]);
     }
 
     // Extract formulas
-    const formulasMatch = invText.match(/\[FORMULAS\]:\s*([\s\S]*?)(?=\[EXAMPLES\]|$)/i);
+    const formulasMatch = invText.match(/\[FORMULAS\]:\s*([\s\S]*?)(?=\[EXAMPLES\]:|$)/i);
     if (formulasMatch) {
-      result.formulas = formulasMatch[1].split('\n').map(f => f.replace(/^[•\-\*]\s*/, '').trim()).filter(f => f && !f.toLowerCase().includes('none'));
+      result.formulas = parseInvLines(formulasMatch[1]);
     }
 
     // Extract examples
     const examplesMatch = invText.match(/\[EXAMPLES\]:\s*([\s\S]*?)$/i);
     if (examplesMatch) {
-      result.examples = examplesMatch[1].split('\n').map(e => e.replace(/^[•\-\*]\s*/, '').trim()).filter(e => e && !e.toLowerCase().includes('none'));
+      result.examples = parseInvLines(examplesMatch[1]);
     }
   }
 
@@ -1561,10 +1804,14 @@ function isTopicCoveredInNotes(notesText, topicName) {
   const normTopic = normalizeTopicForMatch(topicName);
   const normText = normalizeTopicForMatch(notesText);
 
-  if (textLower.includes(cleanTopic) || (normTopic.length > 3 && normText.includes(normTopic))) {
-    const idx = textLower.indexOf(cleanTopic) !== -1 ? textLower.indexOf(cleanTopic) : normText.indexOf(normTopic);
-    const slice = textLower.slice(Math.max(0, idx - 40), Math.min(textLower.length, idx + cleanTopic.length + 80));
-    if (slice.length > cleanTopic.length + 20 ||
+  const directIdx = textLower.indexOf(cleanTopic);
+  const normIdx = normTopic.length > 3 ? normText.indexOf(normTopic) : -1;
+  if (directIdx !== -1 || normIdx !== -1) {
+    const targetText = directIdx !== -1 ? textLower : normText;
+    const idx = directIdx !== -1 ? directIdx : normIdx;
+    const searchLen = directIdx !== -1 ? cleanTopic.length : normTopic.length;
+    const slice = targetText.slice(Math.max(0, idx - 40), Math.min(targetText.length, idx + searchLen + 80));
+    if (slice.length > searchLen + 20 ||
         /[.:\n\-]/.test(slice) ||
         /(explain|concept|samajh|use|method|rule|formula|law|defined|state|chapter|section)/i.test(slice)) {
       return true;
@@ -1609,7 +1856,7 @@ function extractSubstantiveTopicExplanation(chunk, topicName) {
       if (defLower.includes(cleanTopic) || normDef.includes(normTopic) || (baseTopic.length > 3 && (defLower.includes(baseTopic) || normDef.includes(normBaseTopic)))) {
         const colonIdx = def.indexOf(':');
         const defBody = colonIdx !== -1 ? def.slice(colonIdx + 1).trim() : def.trim();
-        if (defBody.length >= 25 && !defBody.toLowerCase().includes('none')) {
+        if (defBody.length >= 25 && !isNonePlaceholder(defBody)) {
           foundDef = def.trim();
           break;
         }
@@ -1631,7 +1878,7 @@ function extractSubstantiveTopicExplanation(chunk, topicName) {
       if (paraLower.includes(cleanTopic) || (normTopic.length > 3 && normPara.includes(normTopic)) || (baseTopic.length > 3 && (paraLower.includes(baseTopic) || normPara.includes(normBaseTopic)))) {
         // Strip standalone placeholder headings out of the paragraph
         const cleanedPara = para
-          .replace(/^###\s*Section[^\n]*\n?/gim, '')
+          .replace(/^#{1,6}\s+[^\n]*\n?/gm, '')
           .replace(/^[-*•]\s*\*\*Key Concepts:\*\*\s*\n?/gim, '')
           .replace(/^[-*•]\s*\*\*Definitions:\*\*\s*\n?/gim, '')
           .replace(/^[-*•]\s*\*\*Formulas & Rules:\*\*\s*\n?/gim, '')
@@ -1713,7 +1960,7 @@ function verifyTopicCoverage(allInventories, synthesizedNotesText) {
     if (Array.isArray(inv.formulas)) {
       for (const f of inv.formulas) {
         const clean = f.trim();
-        if (clean.length > 2 && !clean.toLowerCase().includes('none')) {
+        if (clean.length > 2 && !isNonePlaceholder(clean)) {
           const normFormulaKey = normalizeFormulaForMatch(clean);
           if (!formulaMap.has(normFormulaKey)) {
             formulaMap.set(normFormulaKey, clean);
@@ -1747,8 +1994,10 @@ function verifyTopicCoverage(allInventories, synthesizedNotesText) {
 
     if (matchIdx !== -1) {
       const snippet = extractEvidenceSnippet(textRaw, topic, 60) || extractEvidenceSnippet(textRaw, topic.split(/\s+/)[0], 60) || `Match found for: ${topic}`;
-      const surroundingSlice = textLower.slice(Math.max(0, matchIdx - 60), Math.min(textLower.length, matchIdx + cleanTopic.length + 80));
-      const hasExplanatoryContext = surroundingSlice.length > cleanTopic.length + 20 ||
+      const targetText = matchedViaNorm ? textNormalized : textLower;
+      const searchLen = matchedViaNorm ? normTopic.length : cleanTopic.length;
+      const surroundingSlice = targetText.slice(Math.max(0, matchIdx - 60), Math.min(targetText.length, matchIdx + searchLen + 80));
+      const hasExplanatoryContext = surroundingSlice.length > searchLen + 20 ||
         /[.:\n\-]/.test(surroundingSlice) ||
         /(explain|concept|samajh|use|method|rule|formula|law|defined|state|chapter|section)/i.test(surroundingSlice);
 
@@ -1872,7 +2121,7 @@ function verifyTopicCoverage(allInventories, synthesizedNotesText) {
  * - If genuine content cannot be recovered, does not generate an empty supplementary section.
  * - Avoids adding supplementary explanations for concepts already adequately covered.
  */
-function recoverMissingTopics(synthesizedNotes, missingTopics = [], missingFormulas = [], chunkResults = []) {
+function recoverMissingTopics(synthesizedNotes, missingTopics = [], missingFormulas = [], chunkResults = [], options = {}) {
   if ((!missingTopics || missingTopics.length === 0) && (!missingFormulas || missingFormulas.length === 0)) {
     return {
       recoveredNotes: synthesizedNotes,
@@ -1965,7 +2214,11 @@ function recoverMissingTopics(synthesizedNotes, missingTopics = [], missingFormu
     }
   }
 
-  const recoveryBlock = `\n\n## Supplementary Topic Explanations (Recovered Topics & Formulas)\n(Yeh section un topics ko preserve karne ke liye add kiya gaya hai jo source lecture me present the):\n\n${recoveredSections.join('\n\n')}\n`;
+  const isHinglish = String(options?.language || 'english').toLowerCase().trim() === 'hinglish';
+  const recoveryIntro = isHinglish
+    ? '(Yeh section un topics ko preserve karne ke liye add kiya gaya hai jo source lecture me present the):'
+    : '(Added to preserve concepts and formulas covered in the source lecture):';
+  const recoveryBlock = `\n\n## Supplementary Topic Explanations (Recovered Topics & Formulas)\n${recoveryIntro}\n\n${recoveredSections.join('\n\n')}\n`;
 
   if (insertIndex !== -1) {
     updatedNotes = updatedNotes.slice(0, insertIndex) + recoveryBlock + '\n' + updatedNotes.slice(insertIndex);
@@ -1990,7 +2243,7 @@ function validateSubjectContentAppropriateness(notesText, subjectProfile = null)
     return { appropriate: true, warnings };
   }
 
-  const codeFenceRegex = /```(java|python|py|cpp|c\+\+|c|javascript|js|typescript|ts)\s*\n([\s\S]*?)```/gi;
+  const codeFenceRegex = /```(java|python|py|cpp|c\+\+|c|javascript|js|typescript|ts|rust|go|golang|ruby|php|sql)\s*\n([\s\S]*?)```/gi;
   let match;
   while ((match = codeFenceRegex.exec(notesText)) !== null) {
     warnings.push({
@@ -2003,6 +2256,59 @@ function validateSubjectContentAppropriateness(notesText, subjectProfile = null)
   return {
     appropriate: warnings.length === 0,
     warnings
+  };
+}
+
+/**
+ * Deterministically repairs structural Markdown defects (odd ``` code fences, odd $$ math
+ * delimiters, or leaked leading === INVENTORY === metadata) without consuming extra AI quota.
+ */
+function repairStructuralMarkdownArtifacts(notesText) {
+  if (!notesText || typeof notesText !== 'string') {
+    return { markdown: '', repaired: false, repairsApplied: [] };
+  }
+
+  let updated = notesText.trim();
+  const repairsApplied = [];
+
+  // 1. Strip accidental leading === INVENTORY === block if === SECTION_NOTES === marker was omitted
+  if (/^===\s*INVENTORY\s*===/i.test(updated)) {
+    const notesIdx = updated.search(/===\s*SECTION_NOTES\s*===/i);
+    if (notesIdx !== -1) {
+      updated = updated.slice(notesIdx).replace(/^===\s*SECTION_NOTES\s*===\s*/i, '').trim();
+      repairsApplied.push('STRIPPED_INVENTORY_HEADER');
+    } else {
+      const headingIdx = updated.search(/\n#{1,3}\s+/);
+      if (headingIdx !== -1) {
+        updated = updated.slice(headingIdx).trim();
+        repairsApplied.push('STRIPPED_INVENTORY_HEADER');
+      }
+    }
+  }
+
+  // 2. Close unclosed fenced code block at EOF
+  const fenceMatches = updated.match(/```/g) || [];
+  if (fenceMatches.length % 2 !== 0) {
+    updated = `${updated}\n\`\`\``;
+    repairsApplied.push('CLOSED_UNCLOSED_CODE_FENCE');
+  }
+
+  // 3. Close unclosed display $$ math delimiter outside fenced code blocks
+  const nonCodeParts = updated.split(/(```[\s\S]*?```)/g);
+  let totalDisplayDollars = 0;
+  for (let i = 0; i < nonCodeParts.length; i += 2) {
+    const m = nonCodeParts[i].match(/\$\$/g);
+    if (m) totalDisplayDollars += m.length;
+  }
+  if (totalDisplayDollars % 2 !== 0) {
+    updated = `${updated}\n$$`;
+    repairsApplied.push('CLOSED_UNCLOSED_MATH_BLOCK');
+  }
+
+  return {
+    markdown: updated,
+    repaired: repairsApplied.length > 0,
+    repairsApplied
   };
 }
 
@@ -2023,12 +2329,20 @@ function auditLectureNotesCompleteness(notesText, allInventories = [], options =
   const warnings = [];
   const notes = notesText || '';
 
-  // 1. Check for empty or near-empty headings
+  // 1. Check for empty or near-empty headings (ignoring lines inside fenced code blocks!)
   const lines = notes.split('\n');
   const headingRegex = /^(#{1,6})\s+(.+)$/;
   const headings = [];
+  let inCodeFence = false;
 
   for (let i = 0; i < lines.length; i++) {
+    const trimmedLine = lines[i].trim();
+    if (/^```/.test(trimmedLine)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence) continue;
+
     const match = lines[i].match(headingRegex);
     if (match) {
       headings.push({
@@ -2044,7 +2358,8 @@ function auditLectureNotesCompleteness(notesText, allInventories = [], options =
     const startLine = headings[h].lineIndex + 1;
     const endLine = h + 1 < headings.length ? headings[h + 1].lineIndex : lines.length;
     const contentBetween = lines.slice(startLine, endLine).join('\n').trim();
-    if (contentBetween.length < 20) {
+    const followedBySubheading = h + 1 < headings.length && headings[h + 1].level > headings[h].level;
+    if (contentBetween.length < 20 && !followedBySubheading) {
       emptyHeadings.push({
         title: headings[h].title,
         charCount: contentBetween.length,
@@ -2272,6 +2587,8 @@ module.exports = {
   OLLAMA_NUM_CTX,
   normalizeTranscriptSegments,
   parseTranscriptInput,
+  formatTimestampLabel,
+  formatChunkWithTimestamps,
   createIntelligentChunks,
   createOllamaSubChunks,
   generateChunkCacheKey,
@@ -2299,5 +2616,6 @@ module.exports = {
   isTopicCoveredInNotes,
   verifyTopicCoverage,
   recoverMissingTopics,
+  repairStructuralMarkdownArtifacts,
   auditLectureNotesCompleteness
 };

@@ -103,8 +103,12 @@ export function normalizeNotesMarkdown(raw) {
   // 0. Unwrap accidental full-document ```markdown ... ``` fence returned by an LLM
   const outerMarkdownFence = text.match(/^(?:<!--[\s\S]*?-->\s*)*```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$/i)
   if (outerMarkdownFence && outerMarkdownFence[1] && outerMarkdownFence[1].trim().length > 40) {
-    const leadingComments = text.slice(0, text.indexOf('```')).trim()
-    text = leadingComments ? `${leadingComments}\n\n${outerMarkdownFence[1].trim()}` : outerMarkdownFence[1].trim()
+    const innerCandidate = outerMarkdownFence[1]
+    const innerFenceCount = (innerCandidate.match(/^[ \t]*```/gm) || []).length
+    if (innerFenceCount % 2 === 0) {
+      const leadingComments = text.slice(0, text.indexOf('```')).trim()
+      text = leadingComments ? `${leadingComments}\n\n${innerCandidate.trim()}` : innerCandidate.trim()
+    }
   }
 
   // 1. Remove literal backslashes on isolated lines (e.g. \n\s*\\\s*\n)
@@ -114,9 +118,10 @@ export function normalizeNotesMarkdown(raw) {
   text = text.replace(/\\`\\`\\`/g, '```')
   text = text.replace(/^\\```/gm, '```')
 
-  // 3. Outdent indented code fences (prevents code blocks from rendering as raw backticks inside lists)
-  text = text.replace(/^[ \t]*(```[a-zA-Z0-9_-]*\n[\s\S]*?\n)[ \t]*(```)/gm, (match, body, close) => {
-    const unindentedBody = body.replace(/^[ \t]{1,4}/gm, '')
+  // 3. Outdent ONLY genuinely indented code fences (never strip leading indentation from top-level code blocks)
+  text = text.replace(/^([ \t]+)(```[a-zA-Z0-9_-]*\r?\n[\s\S]*?\r?\n)[ \t]*(```)/gm, (match, indent, body, close) => {
+    const indentRegex = new RegExp(`^[ \\t]{1,${indent.length}}`, 'gm')
+    const unindentedBody = body.replace(indentRegex, '')
     return `\n\n${unindentedBody}${close}\n\n`
   })
 
@@ -193,8 +198,8 @@ export function cleanHeadingText(text) {
   // Preserves "2.1 Subtopic", "Step 1: ...", math formulas like $\mathcal{O}(1)$
   cleaned = cleaned.replace(/^(?:1\.|2\.|2\.[SVX]|3\.|4\.|5\.|6\.|7\.)\s*(?=(?:Overview|Exhaustive|Topic|Consolidated|Comprehensive|Formula|Key Takeaways|Concluding|Final|Companion|Visual|Supplementary)\b)/i, '').trim()
 
-  // 4. Clean stray outer brackets around the entire heading if wrapped
-  if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+  // 4. Clean stray outer brackets around the entire heading if wrapped (preserve standalone [MM:SS] timestamps)
+  if (cleaned.startsWith('[') && cleaned.endsWith(']') && !/^\[\d{1,2}:\d{2}(?::\d{2})?\]$/.test(cleaned)) {
     cleaned = cleaned.slice(1, -1).trim()
   }
 
@@ -256,9 +261,10 @@ export function extractTableOfContents(rawMarkdown) {
 /**
  * Inline KaTeX & Text Formatter:
  * Parses display math ($$...$$) and inline math ($...$) with KaTeX, bold (**...**), code (`...`), italics (*...*),
- * and renders prominent content origin badges ([Lecture Content], [Visual Evidence], etc.).
+ * renders prominent content origin badges ([Lecture Content], [Visual Evidence], etc.),
+ * and turns inline lecture timestamps ([MM:SS], [HH:MM:SS]) into clickable seek links when onSeekTo is provided.
  */
-export function renderInlineContent(text) {
+export function renderInlineContent(text, onSeekTo = null) {
   if (!text || typeof text !== 'string') return null
 
   // First split ONLY on display math ($$...$$) so bold/italic spans containing inline $math$ stay intact
@@ -301,8 +307,9 @@ export function renderInlineContent(text) {
     }
 
     // Mask inline math ($...$) BEFORE bold/italic parsing so **bold $1$ text** formats cleanly without stray **
+    // Ignores escaped currency (\$100) and spaced currency ranges ("$5 to $10")
     const inlineMathHtmls = []
-    const maskedContent = part.content.replace(/\$([^\$\n]+?)\$/g, (_, rawExpr) => {
+    const maskedContent = part.content.replace(/(?<!\\)\$(?!\s)([^\$\n]*?[^\s\\])(?<!\\)\$/g, (_, rawExpr) => {
       const expr = rawExpr.trim().replace(/\[\s*(?:∅|\\emptyset|\\varnothing)\s*\]/g, '[]')
       const token = `\uE000INLINEMATH_${inlineMathHtmls.length}\uE001`
       const renderInlinePart = (part) => {
@@ -321,19 +328,50 @@ export function renderInlineContent(text) {
       return token
     })
 
-    let formattedHtml = formatSimpleMarkdown(maskedContent)
+    let formattedHtml = formatSimpleMarkdown(maskedContent, {
+      clickableTimestamps: typeof onSeekTo === 'function'
+    })
     formattedHtml = formattedHtml.replace(/\uE000INLINEMATH_(\d+)\uE001/g, (_, idxStr) => {
       const mIdx = Number(idxStr)
       return inlineMathHtmls[mIdx] !== undefined ? inlineMathHtmls[mIdx] : ''
     })
 
-    return <span key={pIdx} dangerouslySetInnerHTML={{ __html: formattedHtml }} />
+    const handleInlineClick = typeof onSeekTo === 'function'
+      ? (e) => {
+          const seekEl = e.target?.closest?.('[data-seek-sec]')
+          if (!seekEl) return
+          e.preventDefault()
+          e.stopPropagation()
+          const sec = Number(seekEl.getAttribute('data-seek-sec'))
+          if (Number.isFinite(sec)) {
+            onSeekTo(sec)
+          }
+        }
+      : undefined
+
+    return <span key={pIdx} onClick={handleInlineClick} dangerouslySetInnerHTML={{ __html: formattedHtml }} />
   })
 }
 
-export function formatSimpleMarkdown(str) {
+export function formatSimpleMarkdown(str, options = {}) {
   if (!str) return ''
-  return str
+  const escapeHtmlChars = (input) =>
+    String(input)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+
+  const inlineCodeTokens = []
+  const withCodeMasked = str.replace(/`([^`]+)`/g, (_, codeText) => {
+    const noWrap = codeText.length <= 28 ? ' whitespace-nowrap' : ''
+    const idx = inlineCodeTokens.length
+    inlineCodeTokens.push(`<code class="px-1.5 py-0.5 rounded bg-slate-100 text-purple-900 border border-purple-200/60 font-mono text-xs font-semibold${noWrap}">${escapeHtmlChars(codeText)}</code>`)
+    return `\uE000INLINECODE_${idx}\uE001`
+  })
+
+  let html = escapeHtmlChars(withCodeMasked)
+    // Unescape currency \$ -> $ in prose after inline $math$ has already been masked
+    .replace(/\\\$/g, '$')
     // Repair malformed bold/italic colons (*Label**: or **Label*: -> **Label**:)
     .replace(/(^|[\s(>])\*([^*\n]+?)\*\*:/gm, '$1**$2**:')
     .replace(/(^|[\s(>])\*\*([^*\n]+?)\*:/gm, '$1**$2**:')
@@ -347,18 +385,34 @@ export function formatSimpleMarkdown(str) {
     .replace(/\[Visual Evidence\]/g, '<span class="inline-flex items-center px-2 py-0.5 mx-1 rounded-md bg-emerald-50 text-emerald-900 border border-emerald-200 text-[11px] font-bold tracking-tight shadow-2xs">Visual Evidence</span>')
     .replace(/\[Companion Slide\]/g, '<span class="inline-flex items-center px-2 py-0.5 mx-1 rounded-md bg-indigo-50 text-indigo-900 border border-indigo-200 text-[11px] font-bold tracking-tight shadow-2xs">Companion Slide</span>')
     .replace(/\[Lecture Visual\]/g, '<span class="inline-flex items-center px-2 py-0.5 mx-1 rounded-md bg-purple-50 text-purple-900 border border-purple-200 text-[11px] font-bold tracking-tight shadow-2xs">Lecture Visual</span>')
+
+  if (options && options.clickableTimestamps) {
+    html = html.replace(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/g, (full, ts) => {
+      const segs = ts.split(':').map(Number)
+      let sec = null
+      if (segs.length === 3 && segs[1] < 60 && segs[2] < 60) {
+        sec = segs[0] * 3600 + segs[1] * 60 + segs[2]
+      } else if (segs.length === 2 && segs[1] < 60) {
+        sec = segs[0] * 60 + segs[1]
+      }
+      if (sec === null || Number.isNaN(sec)) return full
+      return `<button type="button" data-seek-sec="${sec}" class="inline-flex items-center gap-0.5 px-1.5 py-0.5 mx-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/80 font-mono text-[0.82em] font-semibold cursor-pointer transition align-baseline print:bg-slate-100 print:text-slate-700 print:border-slate-300" title="Seek video to ${ts}">&#9654; ${ts}</button>`
+    })
+  }
+
+  return html
     // Bold
     .replace(/\*\*([^*]+)\*\*/g, '<strong class="font-bold text-slate-950">$1</strong>')
-    // Inline code (keep short array expressions unbroken)
-    .replace(/`([^`]+)`/g, (_, codeText) => {
-      const noWrap = codeText.length <= 28 ? ' whitespace-nowrap' : ''
-      return `<code class="px-1.5 py-0.5 rounded bg-slate-100 text-purple-900 border border-purple-200/60 font-mono text-xs font-semibold${noWrap}">${codeText}</code>`
-    })
     // Italic
     .replace(/\*([^*]+)\*/g, '<em class="italic text-slate-900">$1</em>')
     // Strip any leftover stray unmatched asterisks next to colons or standalone bold markers
     .replace(/([^\s*])\*:/g, '$1:')
     .replace(/\*\*/g, '')
+    // Restore inline code spans untouched
+    .replace(/\uE000INLINECODE_(\d+)\uE001/g, (_, idxStr) => {
+      const cIdx = Number(idxStr)
+      return inlineCodeTokens[cIdx] !== undefined ? inlineCodeTokens[cIdx] : ''
+    })
 }
 
 /**
@@ -368,7 +422,8 @@ export function formatSimpleMarkdown(str) {
 export function FormulaCard({ math, label = 'Mathematical Formula / Complexity Rule' }) {
   const renderedHtml = useMemo(() => {
     try {
-      return katex.renderToString(math.trim(), {
+      const normalizedMath = (math || '').trim().replace(/\[\s*(?:∅|\\emptyset|\\varnothing)\s*\]/g, '[]')
+      return katex.renderToString(normalizedMath, {
         displayMode: true,
         throwOnError: false
       })
@@ -443,7 +498,10 @@ export function CodeBlockCard({ language, code }) {
       const prismLang = Prism.languages[normLang] || Prism.languages.javascript || Prism.languages.plaintext
       return Prism.highlight(cleanCode, prismLang, normLang)
     } catch (e) {
-      return cleanCode
+      return String(cleanCode || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
     }
   }, [cleanCode, normLang])
 
@@ -591,7 +649,7 @@ export function sanitizeMermaidCode(raw) {
   })
 
   // Render pure graph/tree vertex topologies with circular nodes 1((1)) instead of flowchart rectangles
-  const hasFlowchartBoxes = /\[[^\]\r\n]{2,}\]|\{[^}\r\n]{2,}\}|subgraph\b/i.test(code)
+  const hasFlowchartBoxes = /\[[^\]\r\n]{1,}\]|\{[^}\r\n]{1,}\}|\(\([^)\r\n]+\)\)|subgraph\b/i.test(code)
   const isGraphHeader = /^(?:graph|flowchart)\s+(?:TD|LR|TB|RL|BT)\b/im.test(code)
   if (isGraphHeader && !hasFlowchartBoxes) {
     const edgeOpRegex = /^(\s*)([A-Za-z0-9_]{1,4})(\s*(?:---|-->|-\.-|-\.->|==>|<-->)(?:\|[^|\r\n]*\|)?\s*)([A-Za-z0-9_]{1,4})(\s*(?:;.*)?)$/
@@ -843,7 +901,7 @@ export const MermaidDiagramCard = React.memo(function MermaidDiagramCard({ code,
  * 4. Visual Comparison / Dry Run Table Card
  * Clean bordered container with readable column headers, alternating row backgrounds, and horizontal scroll.
  */
-export function TableCard({ token }) {
+export function TableCard({ token, onSeekTo = null }) {
   if (!token || !token.header || !token.rows) return null
   const isCompactTable = token.rows.length <= 8
 
@@ -860,7 +918,7 @@ export function TableCard({ token }) {
             <tr className="bg-slate-900 text-white font-semibold print:bg-slate-100 print:text-slate-900 print:break-inside-avoid">
               {token.header.map((col, idx) => (
                 <th key={idx} className="px-4 py-3 border-b border-slate-800 print:border-slate-300 print:py-2 print:px-3">
-                  {renderInlineContent(col.text)}
+                  {renderInlineContent(col.text, onSeekTo)}
                 </th>
               ))}
             </tr>
@@ -873,7 +931,7 @@ export function TableCard({ token }) {
               >
                 {row.map((cell, cIdx) => (
                   <td key={cIdx} className="px-4 py-3 leading-relaxed print:py-2 print:px-3 print:border-b print:border-slate-200">
-                    {renderInlineContent(cell.text)}
+                    {renderInlineContent(cell.text, onSeekTo)}
                   </td>
                 ))}
               </tr>
@@ -921,12 +979,12 @@ export function isGenuineDefinition(line) {
 /**
  * 5. Important Definition Card (Accent Left Border)
  */
-export function DefinitionItem({ line }) {
+export function DefinitionItem({ line, onSeekTo = null }) {
   const match = line.match(/^[-*•]?\s*\*\*([^*]+)\*\*:\s*(.*)$/)
   if (!match) {
     return (
       <li className="leading-[1.75] text-slate-800 text-sm sm:text-base my-1.5">
-        {renderInlineContent(line.replace(/^[-*•]\s*/, ''))}
+        {renderInlineContent(line.replace(/^[-*•]\s*/, ''), onSeekTo)}
       </li>
     )
   }
@@ -940,7 +998,7 @@ export function DefinitionItem({ line }) {
         <span>{term}</span>
       </h4>
       <p className="text-slate-800 leading-[1.75] text-xs sm:text-sm font-normal">
-        {renderInlineContent(definition)}
+        {renderInlineContent(definition, onSeekTo)}
       </p>
     </div>
   )
@@ -949,7 +1007,7 @@ export function DefinitionItem({ line }) {
 /**
  * 6. Worked Example Card (Classroom Problems & Step-by-Step Walks)
  */
-export function ExampleCard({ title = 'Classroom Worked Example', content }) {
+export function ExampleCard({ title = 'Classroom Worked Example', content, onSeekTo = null }) {
   return (
     <div className="my-5 rounded-xl bg-amber-50/50 border border-amber-200/80 shadow-2xs p-4 sm:p-5 text-slate-950 transition hover:border-amber-300">
       <div className="flex items-center gap-2 mb-2 pb-2 border-b border-amber-200/60 text-xs font-bold text-amber-900 tracking-wider uppercase">
@@ -957,7 +1015,7 @@ export function ExampleCard({ title = 'Classroom Worked Example', content }) {
         <span>{title}</span>
       </div>
       <div className="text-slate-900 text-xs sm:text-sm leading-[1.75] font-normal">
-        {renderInlineContent(content)}
+        {renderInlineContent(content, onSeekTo)}
       </div>
     </div>
   )
@@ -1611,7 +1669,7 @@ export function CompanionSlideCard({
 export function parseTimestampToSeconds(ts) {
   if (typeof ts === 'number') return ts
   if (!ts || typeof ts !== 'string') return 0
-  const clean = ts.replace(/^[~s\s]+/, '').replace(/s$/, '').trim()
+  const clean = ts.replace(/^[~[\s]+/, '').replace(/[\]s\s]+$/, '').trim()
   const parts = clean.split(':').map(p => parseFloat(p))
   if (parts.length === 3) {
     return (parts[0] || 0) * 3600 + (parts[1] || 0) * 60 + (parts[2] || 0)
@@ -2222,6 +2280,86 @@ export default function StudyNotesViewer({
     }
   }, [content])
 
+  // Track visual assets already embedded inline via [Lecture Visual] / [Companion Slide] blockquotes
+  const inlineEmbeddedVisualKeys = useMemo(() => {
+    const keys = new Set()
+    for (const tok of tokens) {
+      if (tok?.type !== 'blockquote' || typeof tok.text !== 'string') continue
+      if (tok.text.includes('[Lecture Visual]')) {
+        const mId = tok.text.match(/\[Lecture Visual\]\s+([^\s]+)\s+at/i)
+        const mFile = tok.text.match(/\*\*Filename:\*\*\s*([^\n\r]+)/i)
+        if (mId?.[1]) keys.add(mId[1].trim())
+        if (mFile?.[1]) keys.add(mFile[1].trim())
+      } else if (tok.text.includes('[Companion Slide]')) {
+        const mNum = tok.text.match(/Slide\s+(\d+)/i)
+        const mFile = tok.text.match(/`([^`]+\.(?:jpg|jpeg|png|webp))`/i)
+        if (mNum?.[1]) keys.add(`slide_${mNum[1].trim()}`)
+        if (mFile?.[1]) keys.add(mFile[1].trim())
+      }
+    }
+    return keys
+  }, [tokens])
+
+  // Build heading -> matched visuals lookup + fallback list of matched visuals/slides not inline
+  const { visualByHeadingKey, unplacedMatchedVisuals, unplacedMatchedSlides } = useMemo(() => {
+    const map = new Map()
+    const seenIds = new Set(inlineEmbeddedVisualKeys)
+    const fallbackVisuals = []
+
+    const normalizeKey = (rawHeading) =>
+      cleanHeadingText(String(rawHeading || '').replace(/^#+\s*/, ''))
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim()
+
+    if (activeVisualKnowledgeManifest) {
+      const matchedList = Array.isArray(activeVisualKnowledgeManifest.matchedVisuals)
+        ? activeVisualKnowledgeManifest.matchedVisuals
+        : []
+
+      for (const v of matchedList) {
+        if (!v) continue
+        const fileKey = v.originalImageReference || v.sourceAssetReference?.filename || ''
+        if ((v.visualId && seenIds.has(v.visualId)) || (fileKey && seenIds.has(fileKey))) {
+          continue
+        }
+        if (v.visualId) seenIds.add(v.visualId)
+        if (fileKey) seenIds.add(fileKey)
+
+        const normSecKey = normalizeKey(v.associatedNoteSection || v.associatedTopic || '')
+        const matchedHeadingExists = normSecKey && tokens.some(
+          (t) => t?.type === 'heading' && (normalizeKey(t.text) === normSecKey || normalizeKey(t.text).includes(normSecKey))
+        )
+
+        if (matchedHeadingExists) {
+          if (!map.has(normSecKey)) map.set(normSecKey, [])
+          map.get(normSecKey).push(v)
+        } else {
+          fallbackVisuals.push(v)
+        }
+      }
+    }
+
+    const extraSlides = []
+    if (activeSlideSyncManifest && Array.isArray(activeSlideSyncManifest.results)) {
+      for (const r of activeSlideSyncManifest.results) {
+        if (!r || r.timestampStatus === 'unmatched') continue
+        const slideKey = `slide_${r.slideNumber}`
+        const fileKey = r.filename || `${slideKey}.jpg`
+        if (seenIds.has(slideKey) || seenIds.has(fileKey)) continue
+        seenIds.add(slideKey)
+        seenIds.add(fileKey)
+        extraSlides.push(r)
+      }
+    }
+
+    return {
+      visualByHeadingKey: map,
+      unplacedMatchedVisuals: fallbackVisuals,
+      unplacedMatchedSlides: extraSlides
+    }
+  }, [activeVisualKnowledgeManifest, activeSlideSyncManifest, inlineEmbeddedVisualKeys, tokens])
+
   // Extract structured Table of Contents with stable anchors & duplicate handling
   const tableOfContents = useMemo(() => {
     return extractTableOfContents(content)
@@ -2611,7 +2749,7 @@ export default function StudyNotesViewer({
                 return (
                   <div key={idx} id={anchorId} className="heading-wrapper pt-8 pb-3 border-b border-slate-200 group scroll-mt-24 print:pt-4 print:pb-2 print:border-b-2 print:border-slate-300 print:break-after-avoid print:break-inside-avoid">
                     <h1 className="text-[28px] font-bold text-slate-900 tracking-tight leading-tight flex items-center justify-between print:text-xl">
-                      <span>{renderInlineContent(cleanedHeading)}</span>
+                      <span>{renderInlineContent(cleanedHeading, onSeekTo)}</span>
                       <a href={`#${anchorId}`} className="text-slate-300 hover:text-indigo-600 opacity-0 group-hover:opacity-100 transition p-1 print:hidden">
                         <Hash className="w-5 h-5" />
                       </a>
@@ -2620,50 +2758,81 @@ export default function StudyNotesViewer({
                 )
               }
 
-              if (token.depth === 2) {
-                const isVisual = token.text.includes('2.V') || token.text.includes('Visual Evidence')
-                const isCompanion = token.text.includes('2.S') || token.text.includes('Companion Lecture Slides')
-                const isRecovery = token.text.includes('2.X') || token.text.includes('Supplementary')
-                return (
-                  <div 
-                    key={idx} 
-                    id={anchorId}
-                    className={`heading-wrapper mt-10 mb-4 pt-4 group scroll-mt-24 print:mt-6 print:mb-2 print:pt-2 print:break-after-avoid print:break-inside-avoid ${
-                      isVisual 
-                        ? 'border-t-2 border-emerald-400' 
-                        : (isCompanion ? 'border-t-2 border-indigo-400' : (isRecovery ? 'border-t-2 border-purple-400' : 'border-t border-slate-200'))
-                    }`}
-                  >
-                    <h2 className="text-[22px] font-bold text-slate-900 tracking-tight leading-snug flex items-center justify-between print:text-lg">
-                      <span>{renderInlineContent(cleanedHeading)}</span>
-                      <a href={`#${anchorId}`} className="text-slate-300 hover:text-indigo-600 opacity-0 group-hover:opacity-100 transition p-1 print:hidden">
-                        <Hash className="w-4 h-4" />
-                      </a>
-                    </h2>
-                  </div>
-                )
-              }
+              if (token.depth === 2 || token.depth === 3) {
+                const isVisual = token.depth === 2 && (token.text.includes('2.V') || token.text.includes('Visual Evidence'))
+                const isCompanion = token.depth === 2 && (token.text.includes('2.S') || token.text.includes('Companion Lecture Slides'))
+                const isRecovery = token.depth === 2 && (token.text.includes('2.X') || token.text.includes('Supplementary'))
+                const isSupplementary = token.depth === 3 && token.text.includes('Supplementary Concept')
+                const normH = cleanedHeading.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+                const matchedInlineVisuals = []
+                for (const [k, items] of visualByHeadingKey.entries()) {
+                  if (k === normH || normH.includes(k)) {
+                    for (const it of items) matchedInlineVisuals.push(it)
+                  }
+                }
 
-              if (token.depth === 3) {
-                const isSupplementary = token.text.includes('Supplementary Concept')
                 return (
-                  <div key={idx} id={anchorId} className="heading-wrapper mt-6 mb-2 group scroll-mt-24 print:mt-4 print:mb-1 print:break-after-avoid print:break-inside-avoid">
-                    <h3 className={`text-[18px] font-semibold tracking-tight leading-snug flex items-center justify-between print:text-base ${
-                      isSupplementary ? 'text-purple-950' : 'text-slate-900'
-                    }`}>
-                      <span>{renderInlineContent(cleanedHeading)}</span>
-                      <a href={`#${anchorId}`} className="text-slate-300 hover:text-indigo-600 opacity-0 group-hover:opacity-100 transition p-1 print:hidden">
-                        <Hash className="w-3.5 h-3.5" />
-                      </a>
-                    </h3>
-                  </div>
+                  <React.Fragment key={idx}>
+                    <div
+                      id={anchorId}
+                      className={
+                        token.depth === 2
+                          ? `heading-wrapper mt-10 mb-4 pt-4 group scroll-mt-24 print:mt-6 print:mb-2 print:pt-2 print:break-after-avoid print:break-inside-avoid ${
+                              isVisual
+                                ? 'border-t-2 border-emerald-400'
+                                : (isCompanion ? 'border-t-2 border-indigo-400' : (isRecovery ? 'border-t-2 border-purple-400' : 'border-t border-slate-200'))
+                            }`
+                          : 'heading-wrapper mt-6 mb-2 group scroll-mt-24 print:mt-4 print:mb-1 print:break-after-avoid print:break-inside-avoid'
+                      }
+                    >
+                      {token.depth === 2 ? (
+                        <h2 className="text-[22px] font-bold text-slate-900 tracking-tight leading-snug flex items-center justify-between print:text-lg">
+                          <span>{renderInlineContent(cleanedHeading, onSeekTo)}</span>
+                          <a href={`#${anchorId}`} className="text-slate-300 hover:text-indigo-600 opacity-0 group-hover:opacity-100 transition p-1 print:hidden">
+                            <Hash className="w-4 h-4" />
+                          </a>
+                        </h2>
+                      ) : (
+                        <h3 className={`text-[18px] font-semibold tracking-tight leading-snug flex items-center justify-between print:text-base ${
+                          isSupplementary ? 'text-purple-950' : 'text-slate-900'
+                        }`}>
+                          <span>{renderInlineContent(cleanedHeading, onSeekTo)}</span>
+                          <a href={`#${anchorId}`} className="text-slate-300 hover:text-indigo-600 opacity-0 group-hover:opacity-100 transition p-1 print:hidden">
+                            <Hash className="w-3.5 h-3.5" />
+                          </a>
+                        </h3>
+                      )}
+                    </div>
+
+                    {matchedInlineVisuals.map((v, vIdx) => (
+                      <LectureVisualCard
+                        key={`${idx}_mv_${v.visualId || vIdx}`}
+                        visualId={v.visualId}
+                        sourceType={v.sourceType}
+                        visualType={v.visualType}
+                        title={v.title}
+                        timestamp={v.formattedTimestamp}
+                        matchingConfidence={v.matchingConfidence}
+                        confidencePercent={Math.round((v.matchingScore || 0) * 100)}
+                        filename={v.originalImageReference || v.sourceAssetReference?.filename}
+                        topic={v.associatedTopic}
+                        matchingEvidence={v.matchReasons && v.matchReasons[0]}
+                        aiSummary={v.analysisReference?.summary || v.analysisReference?.visualDescription}
+                        mermaidCode={v.analysisReference?.mermaidRepresentation}
+                        latexFormula={v.analysisReference?.latexRepresentation}
+                        uncertainty={v.uncertainties && v.uncertainties[0]}
+                        videoId={effectiveVideoId}
+                        onSeekTo={onSeekTo}
+                      />
+                    ))}
+                  </React.Fragment>
                 )
               }
 
               return (
                 <div key={idx} id={anchorId} className="heading-wrapper mt-4 mb-2 group scroll-mt-24 print:mt-3 print:mb-1 print:break-after-avoid print:break-inside-avoid">
                   <h4 className="text-[16px] font-semibold text-slate-800 flex items-center justify-between print:text-sm">
-                    <span>{renderInlineContent(cleanedHeading)}</span>
+                    <span>{renderInlineContent(cleanedHeading, onSeekTo)}</span>
                     <a href={`#${anchorId}`} className="text-slate-300 hover:text-indigo-600 opacity-0 group-hover:opacity-100 transition p-1 print:hidden">
                       <Hash className="w-3 h-3" />
                     </a>
@@ -2695,7 +2864,7 @@ export default function StudyNotesViewer({
 
             // 3. TABLES
             if (token.type === 'table') {
-              return <TableCard key={idx} token={token} />
+              return <TableCard key={idx} token={token} onSeekTo={onSeekTo} />
             }
 
             // 4. DISPLAY MATH ($$...$$)
@@ -2714,7 +2883,7 @@ export default function StudyNotesViewer({
                   return (
                     <div key={idx} className="my-3 space-y-2">
                       {lines.map((l, lIdx) => (
-                        <DefinitionItem key={lIdx} line={l} />
+                        <DefinitionItem key={lIdx} line={l} onSeekTo={onSeekTo} />
                       ))}
                     </div>
                   )
@@ -2723,12 +2892,12 @@ export default function StudyNotesViewer({
 
               // Check if paragraph contains worked / numerical example
               if (token.text.includes('**Worked Example:**') || token.text.includes('**Numerical Example:**') || token.text.includes('[AI-Generated Example]')) {
-                return <ExampleCard key={idx} content={token.text} />
+                return <ExampleCard key={idx} content={token.text} onSeekTo={onSeekTo} />
               }
 
               return (
                 <p key={idx} className="text-slate-800 leading-[1.75] my-4 font-normal max-w-[68ch]">
-                  {renderInlineContent(token.text)}
+                  {renderInlineContent(token.text, onSeekTo)}
                 </p>
               )
             }
@@ -2739,11 +2908,11 @@ export default function StudyNotesViewer({
                 <ul key={idx} className="space-y-2 my-4 pl-5 list-disc text-slate-800 leading-[1.75] marker:text-slate-400 max-w-[68ch]">
                   {token.items.map((item, itemIdx) => {
                     if (isGenuineDefinition(item.text)) {
-                      return <DefinitionItem key={itemIdx} line={item.text} />
+                      return <DefinitionItem key={itemIdx} line={item.text} onSeekTo={onSeekTo} />
                     }
                     return (
                       <li key={itemIdx} className="leading-[1.75] font-normal text-slate-800">
-                        {renderInlineContent(item.text)}
+                        {renderInlineContent(item.text, onSeekTo)}
                       </li>
                     )
                   })}
@@ -2824,8 +2993,11 @@ export default function StudyNotesViewer({
                       frameUrl = getFrameImageUrl(effectiveVideoId || activeVisualManifest.videoId, matchedItem.filename)
                     }
                   } else if (effectiveVideoId && parsedVisual.timestamp) {
-                    const cleanTs = parsedVisual.timestamp.replace(/[^0-9]/g, '_')
-                    frameUrl = getFrameImageUrl(effectiveVideoId, `frame_${cleanTs}.jpg`)
+                    const sec = parseTimestampToSeconds(parsedVisual.timestamp)
+                    if (Number.isFinite(sec) && sec >= 0 && /\d/.test(String(parsedVisual.timestamp))) {
+                      const paddedSec = String(Math.floor(sec)).padStart(5, '0')
+                      frameUrl = getFrameImageUrl(effectiveVideoId, `frame_${paddedSec}_00.jpg`)
+                    }
                   }
 
                   return (
@@ -2849,7 +3021,7 @@ export default function StudyNotesViewer({
               // Standard blockquote styling
               return (
                 <blockquote key={idx} className="my-4 border-l-4 border-indigo-600 bg-indigo-50/40 p-4 rounded-r-xl italic text-slate-800 text-sm sm:text-base leading-[1.75] shadow-2xs">
-                  {renderInlineContent(token.text)}
+                  {renderInlineContent(token.text, onSeekTo)}
                 </blockquote>
               )
             }
@@ -2863,7 +3035,7 @@ export default function StudyNotesViewer({
             if (token.type === 'text' && token.text) {
               return (
                 <p key={idx} className="text-slate-800 leading-[1.75] my-3 font-normal max-w-[68ch]">
-                  {renderInlineContent(token.text)}
+                  {renderInlineContent(token.text, onSeekTo)}
                 </p>
               )
             }
@@ -2875,7 +3047,7 @@ export default function StudyNotesViewer({
               if (!plain) return null
               return (
                 <p key={idx} className="text-slate-800 leading-[1.75] my-3 font-normal max-w-[68ch]">
-                  {renderInlineContent(plain)}
+                  {renderInlineContent(plain, onSeekTo)}
                 </p>
               )
             }
@@ -2887,6 +3059,61 @@ export default function StudyNotesViewer({
             <pre className="whitespace-pre-wrap text-sm text-slate-800 leading-relaxed font-sans bg-slate-50 p-4 rounded-xl border border-slate-200">
               {content.replace(/<!--[\s\S]*?-->/g, '').trim() || content}
             </pre>
+          )}
+
+          {/* Synchronized Matched Slides & Visuals not embedded inline */}
+          {(unplacedMatchedVisuals.length > 0 || unplacedMatchedSlides.length > 0) && (
+            <div className="mt-8 pt-6 border-t border-slate-200 space-y-4">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <Layers className="w-4 h-4 text-indigo-700" />
+                <span>
+                  Synchronized Slides &amp; Visual Evidence ({unplacedMatchedVisuals.length + unplacedMatchedSlides.length})
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {unplacedMatchedVisuals.map((v, mvIdx) => (
+                  <LectureVisualCard
+                    key={`umv_${v.visualId || mvIdx}`}
+                    visualId={v.visualId}
+                    sourceType={v.sourceType}
+                    visualType={v.visualType}
+                    title={v.title}
+                    timestamp={v.formattedTimestamp}
+                    matchingConfidence={v.matchingConfidence}
+                    confidencePercent={Math.round((v.matchingScore || 0) * 100)}
+                    filename={v.originalImageReference || v.sourceAssetReference?.filename}
+                    topic={v.associatedTopic}
+                    matchingEvidence={v.matchReasons && v.matchReasons[0]}
+                    aiSummary={v.analysisReference?.summary || v.analysisReference?.visualDescription}
+                    mermaidCode={v.analysisReference?.mermaidRepresentation}
+                    latexFormula={v.analysisReference?.latexRepresentation}
+                    uncertainty={v.uncertainties && v.uncertainties[0]}
+                    videoId={effectiveVideoId}
+                    onSeekTo={onSeekTo}
+                  />
+                ))}
+                {unplacedMatchedSlides.map((s, msIdx) => {
+                  const sFile = s.filename || `slide_${String(s.slideNumber).padStart(4, '0')}.jpg`
+                  return (
+                    <CompanionSlideCard
+                      key={`ums_${s.slideNumber || msIdx}`}
+                      slideNumber={s.slideNumber}
+                      totalSlides={activeSlideSyncManifest?.totalSlides || null}
+                      topic={s.topic}
+                      timestamp={s.formattedTime}
+                      timestampStatus={s.timestampStatus}
+                      confidencePercent={Math.round((s.confidence || 0) * 100)}
+                      transcriptExcerpt={s.transcriptExcerpt}
+                      keyTerms={s.matchingEvidence?.matchedKeywords}
+                      slideUrl={getSlideImageUrl(effectiveVideoId, sFile)}
+                      videoId={effectiveVideoId}
+                      filename={sFile}
+                      onSeekTo={onSeekTo}
+                    />
+                  )
+                })}
+              </div>
+            </div>
           )}
 
           {/* Unmatched Companion Slides Drawer (Phase 10B Step 3) */}

@@ -39,6 +39,14 @@ const STOPWORDS = new Set([
   'uh', 'right', 'know', 'going', 'talk', 'see', 'look', 'say', 'said', 'today'
 ]);
 
+const GENERIC_LECTURE_TERMS = new Set([
+  'algorithm', 'algorithms', 'example', 'examples', 'problem', 'problems', 'solution', 'solutions',
+  'question', 'questions', 'answer', 'answers', 'topic', 'topics', 'chapter', 'chapters',
+  'section', 'sections', 'lecture', 'lectures', 'slide', 'slides', 'video', 'videos',
+  'introduction', 'overview', 'summary', 'concept', 'concepts', 'method', 'methods',
+  'step', 'steps', 'part', 'parts', 'note', 'notes', 'figure', 'diagram', 'table'
+]);
+
 /**
  * Normalizes text for keyword tokenization.
  * Lowercases, strips punctuation, and collapses multiple whitespace.
@@ -56,18 +64,19 @@ function normalizeText(text) {
 /**
  * Extracts unique keyword tokens from text, filtering stopwords and short strings (< 3 chars).
  */
-function extractKeywords(text) {
+function extractKeywords(text, options = {}) {
   const norm = normalizeText(text);
   if (!norm) return new Set();
 
+  const filterGeneric = Boolean(options.filterGeneric);
   const words = norm.split(' ');
   const keywords = new Set();
 
   for (const word of words) {
     const clean = word.trim();
-    if (clean.length >= 3 && !STOPWORDS.has(clean) && !/^\d+$/.test(clean)) {
-      keywords.add(clean);
-    }
+    if (clean.length < 3 || STOPWORDS.has(clean) || /^\d+$/.test(clean)) continue;
+    if (filterGeneric && GENERIC_LECTURE_TERMS.has(clean)) continue;
+    keywords.add(clean);
   }
 
   return keywords;
@@ -129,10 +138,10 @@ function extractSlideTopic(slideText, fallbackIndex = 1) {
 }
 
 /**
- * Builds temporal context windows across transcript segments.
- * Groups consecutive segments within a rolling 60s–90s window to capture topical context.
+ * Builds temporal context windows across transcript segments using a symmetric [-20s, +60s] window
+ * so slides shown slightly before or after spoken explanation both align cleanly.
  */
-function buildTranscriptWindows(transcriptSegments, windowDurationSec = 75) {
+function buildTranscriptWindows(transcriptSegments, backSec = 20, forwardSec = 60) {
   if (!Array.isArray(transcriptSegments) || transcriptSegments.length === 0) {
     return [];
   }
@@ -142,12 +151,23 @@ function buildTranscriptWindows(transcriptSegments, windowDurationSec = 75) {
   for (let i = 0; i < transcriptSegments.length; i++) {
     const centerSeg = transcriptSegments[i];
     const centerStart = centerSeg.start || 0;
-    const windowEnd = centerStart + windowDurationSec;
+    const windowStart = Math.max(0, centerStart - Math.max(0, Number(backSec) || 0));
+    const windowEnd = centerStart + Math.max(10, Number(forwardSec) || 60);
 
-    const segmentIndices = [i];
-    const windowTexts = [centerSeg.text || ''];
+    const segmentIndices = [];
+    const windowTexts = [];
 
-    // Collect forward segments within windowDurationSec
+    for (let j = i - 1; j >= 0; j--) {
+      const prevSeg = transcriptSegments[j];
+      const prevStart = prevSeg.start || 0;
+      if (prevStart < windowStart) break;
+      segmentIndices.unshift(j);
+      windowTexts.unshift(prevSeg.text || '');
+    }
+
+    segmentIndices.push(i);
+    windowTexts.push(centerSeg.text || '');
+
     for (let j = i + 1; j < transcriptSegments.length; j++) {
       const nextSeg = transcriptSegments[j];
       const nextStart = nextSeg.start || 0;
@@ -162,7 +182,7 @@ function buildTranscriptWindows(transcriptSegments, windowDurationSec = 75) {
     windows.push({
       centerIndex: i,
       segmentIndices,
-      start: centerStart,
+      start: transcriptSegments[segmentIndices[0]].start ?? centerStart,
       end: transcriptSegments[segmentIndices[segmentIndices.length - 1]].end || windowEnd,
       combinedText,
       keywords
@@ -205,11 +225,12 @@ function synchronizeSlidesWithTranscript({ slideManifest, transcriptSegments, vi
     const slideNumber = slide.slideNumber || sIdx + 1;
     const filename = slide.filename || `slide_${String(slideNumber).padStart(4, '0')}.jpg`;
     const slideText = slide.text || '';
-    const slideKeywords = extractKeywords(slideText);
+    const slideKeywords = extractKeywords(slideText, { filterGeneric: true });
     const topic = extractSlideTopic(slideText, slideNumber);
 
-    // If slide has zero extractable text or fewer than 2 keywords: cannot match lexically
-    if (slideKeywords.size < 2 || windows.length === 0) {
+    // If slide has zero extractable text or fewer than 2 domain keywords: fall back to unfiltered once, else unmatched
+    const effectiveKeywords = slideKeywords.size >= 2 ? slideKeywords : extractKeywords(slideText);
+    if (effectiveKeywords.size < 2 || windows.length === 0) {
       unmatchedCount++;
       results.push({
         slideNumber,
@@ -245,14 +266,14 @@ function synchronizeSlidesWithTranscript({ slideManifest, transcriptSegments, vi
       const win = windows[wIdx];
       const matched = [];
 
-      for (const kw of slideKeywords) {
+      for (const kw of effectiveKeywords) {
         if (win.keywords.has(kw)) matched.push(kw);
       }
 
       if (matched.length === 0) continue;
 
       // Lexical overlap ratio
-      const lexicalScore = matched.length / slideKeywords.size;
+      const lexicalScore = matched.length / effectiveKeywords.size;
 
       // Sequential continuity bonus: lecture slides generally progress forward in time
       let sequenceBonus = 0;
@@ -285,7 +306,7 @@ function synchronizeSlidesWithTranscript({ slideManifest, transcriptSegments, vi
         if (!seg) continue;
         const segKws = extractKeywords(seg.text);
         let count = 0;
-        for (const kw of slideKeywords) {
+        for (const kw of effectiveKeywords) {
           if (segKws.has(kw)) count++;
         }
         if (count > maxSegKwCount) {

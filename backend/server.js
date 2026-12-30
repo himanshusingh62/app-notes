@@ -856,6 +856,12 @@ async function callOllamaWithSubChunks(text, mode = 'extract', meta = {}) {
 
   const subResults = []
 
+  const targetLanguage = validateLanguage(meta.language)
+  const isHinglish = targetLanguage === 'hinglish'
+  const languageDirective = isHinglish
+    ? 'in conversational Hinglish (Roman English alphabet only, NO Devanagari script; keep technical terms in English)'
+    : 'in clear, authoritative academic English'
+
   for (const sub of subChunks) {
     console.log(`[Ollama] Processing sub-chunk ${sub.subIndex + 1}/${sub.totalSubs} (${sub.text.length} chars)...`)
 
@@ -863,11 +869,11 @@ async function callOllamaWithSubChunks(text, mode = 'extract', meta = {}) {
     if (mode === 'extract') {
       const subjectRule = subjectProfile.allowProgrammingCode
         ? '- Practical Examples: Examples or code taught in this section'
-        : `- Practical Examples: Subject-authentic equations, structures, reactions, or numerical examples (strictly NO Java/Python code for ${subjectProfile.domain})`
+        : `- Practical Examples: Subject-authentic equations, structures, reactions, timelines, or numerical examples (strictly NO Java/Python code for ${subjectProfile.domain})`
       prompt = `You are an expert tutor creating study notes.
 ${chunkEngine.buildSubjectGuidanceBlock(subjectProfile)}
 
-Extract all key concepts, definitions, formulas, and lecture-relevant examples from this lecture transcript section in simple conversational Hinglish (Roman English alphabet only, NO Devanagari):
+Extract all key concepts, definitions, formulas, and lecture-relevant examples from this lecture transcript section ${languageDirective}:
 
 === INVENTORY ===
 [TOPICS]: Key topic names covered here
@@ -877,8 +883,8 @@ Extract all key concepts, definitions, formulas, and lecture-relevant examples f
 
 === SECTION_NOTES ===
 ### Section Notes:
-- Key Concepts: Clear explanations in Hinglish
-- Definitions: Term meanings in English and Hinglish
+- Key Concepts: Clear explanations ${isHinglish ? 'in Hinglish' : 'in English'}
+- Definitions: Term meanings ${isHinglish ? 'in English and Hinglish' : 'in clear English'}
 - Formulas & Rules: Exact chemical, physical, or mathematical rules mentioned
 ${subjectRule}
 
@@ -886,12 +892,12 @@ Transcript Section:
 ${sub.text}`
     } else if (mode === 'synthesize') {
       const bodyGuidance = subjectProfile.allowProgrammingCode
-        ? 'Sequential detailed topic coverage with clear paragraphs, formulas ($$...$$), lecture-taught code, and tables.'
-        : `Sequential detailed topic coverage with clear paragraphs, chemical/mathematical formulas ($$...$$), diagrams, and tables (strictly NO programming code for ${subjectProfile.domain}).`
+        ? 'Sequential detailed topic coverage with clear paragraphs, formulas ($$...$$), lecture-taught code, and tables where relevant.'
+        : `Sequential detailed topic coverage with clear paragraphs, subject-appropriate formulas ($$...$$), diagrams, and tables only where relevant (strictly NO programming code for ${subjectProfile.domain}).`
       prompt = `You are an expert academic tutor.
 ${chunkEngine.buildSubjectGuidanceBlock(subjectProfile)}
 
-Synthesize the following chapter notes into structured study notes in conversational Hinglish (Roman English letters only, NO Devanagari script):
+Synthesize the following lecture notes into structured study notes ${languageDirective}:
 # ${meta.title || 'Study Notes'}
 
 ## Overview
@@ -901,7 +907,7 @@ Concise introductory context and motivation.
 ${bodyGuidance}
 
 ## Summary & Key Takeaways
-Consolidated revision points and subject-appropriate Markdown comparison table.
+Consolidated revision points and subject-appropriate Markdown comparison table (only if concepts are compared).
 
 Chapter Notes:
 ${sub.text}`
@@ -1064,16 +1070,16 @@ function buildSingleChunkMasterPrompt(transcriptText, title = 'Lecture Study Not
   const subjectBlock = chunkEngine.buildSubjectGuidanceBlock(subjectProfile)
 
   const fidelityRule = subjectProfile.allowProgrammingCode
-    ? '- Prioritize actual teacher explanations, board work, dry runs, exact traversal sequences, spanning-tree pre-order checks, and classroom ordering. Keep adjacency lists consistent with dry-run table neighbor ordering.'
-    : '- Prioritize actual teacher explanations, board diagrams, chemical/molecular structures, equations, derivations, biological processes, and classroom sequence exactly as taught.'
+    ? '- Prioritize actual teacher explanations, board/slide work, dry runs, exact traversal sequences, and classroom ordering based on the transcript and available visual evidence. Keep adjacency lists consistent with dry-run table neighbor ordering.'
+    : '- Prioritize actual teacher explanations, board/slide work, timelines, geographical processes, chemical/molecular structures, equations, derivations, biological processes, and classroom sequence strictly grounded in the transcript and available visual evidence.'
 
   const topicBodyInstruction = subjectProfile.allowProgrammingCode
-    ? '(Explain the concept thoroughly in natural paragraphs. Seamlessly integrate the teacher\'s classroom analogies, intuition, and problem setup. Include formulas, dry-run tables, diagrams, or lecture-relevant code blocks where applicable).'
-    : `(Explain the concept thoroughly in natural paragraphs. Seamlessly integrate the teacher's classroom analogies, intuition, and derivations. Include chemical/mathematical formulas, structural or process diagrams, tables, or worked numericals where applicable — zero programming code).`
+    ? '(Explain the concept thoroughly in natural paragraphs grounded in the transcript and visual evidence. Include formulas, dry-run tables, diagrams, or lecture-taught code blocks ONLY where relevant — never force unused artifacts).'
+    : `(Explain the concept thoroughly in natural paragraphs grounded in the transcript and visual evidence. Include subject-appropriate formulas, timelines, geographical processes, structural/process diagrams, tables, or worked examples ONLY where relevant — zero unrelated programming code).`
 
-  const summaryTableGuidance = subjectProfile.domain === 'computer_science'
+  const summaryTableGuidance = subjectProfile.domain === 'computer_science' && !subjectProfile.isMixedSubject
     ? 'When multiple algorithms or strategies are compared in the lecture (such as BFS vs. DFS), replace repetitive prose with a concise Markdown comparison table covering Data Structures, Tree Traversal Equivalents, Edge Classifications (e.g., Cross Edges vs. Back Edges), Backtracking / Expansion Behavior, and Time & Space Complexity ($\\mathcal{O}(V+E)$ vs. $\\mathcal{O}(V)$ sparse vs. $\\mathcal{O}(V^2)$ matrix/dense), followed by brief non-repetitive exam revision takeaways.'
-    : 'When multiple concepts, compounds, reactions, biological processes, physical laws, or theorems are compared in the lecture, include a concise Markdown comparison table tailored strictly to this subject (properties, structures/equations, mechanisms, and key distinctions), followed by brief high-yield exam revision takeaways. Do NOT insert unrelated CS complexity or programming tables.'
+    : 'When multiple concepts, compounds, reactions, biological processes, physical laws, theorems, historical events/timelines, geographical regions, or mixed-discipline frameworks are compared in the lecture, include a concise Markdown comparison table tailored strictly to the taught subject(s) (do NOT force a table if nothing is compared and do NOT insert unrelated CS complexity or programming tables), followed by brief high-yield exam revision takeaways.'
 
   return `You are an elite academic educator and master student creating exhaustive, university-grade lecture study notes from a YouTube video transcript.
 
@@ -1090,6 +1096,7 @@ ${fidelityRule}
 - If and ONLY if an incomplete explanation genuinely needs brief background clarification, keep it concise (at most 1–2 paragraphs), clearly label it as [AI Supplementary Explanation], and stay 100% inside the lecture's own subject (never add Java/Python/C++ code to non-programming topics).
 - NEVER force an example into every supplementary topic. Include [AI-Generated Example] ONLY when strictly helpful and authentic to the subject.
 - ZERO FABRICATION: Never claim an AI-generated example or diagram was demonstrated by the teacher. Never invent missing lecture facts.
+- TIMESTAMP ANCHORS: Whenever [MM:SS] or [HH:MM:SS] markers appear in the transcript below, include accurate [MM:SS] citations next to major topic headings or key worked examples so students can jump straight to that moment in the lecture.
 
 STRUCTURE OF THE NOTES:
 # ${title}
@@ -1115,7 +1122,24 @@ ${transcriptText}`;
 // Used by both synchronous POST /generate-notes and streaming POST /generate-notes-stream
 // ----------------------------------------------------
 
-async function processNotesGenerationPipeline({ transcript, segments, videoId, videoTitle, language = 'english' }, onEvent = null) {
+function buildScopedCacheKey(videoId, userId = null, language = 'english') {
+  const safeVid = String(videoId || 'video').replace(/[^a-zA-Z0-9_-]/g, '_')
+  const safeLang = validateLanguage(language)
+  if (!userId) {
+    return `${safeVid}__${safeLang}`
+  }
+  const safeUser = String(userId).replace(/[^a-zA-Z0-9_-]/g, '_')
+  return `${safeUser}__${safeVid}__${safeLang}`
+}
+
+function buildScopedActiveJobKey(videoId, userId = null, language = 'english') {
+  const safeVid = String(videoId || 'video').trim()
+  const safeLang = validateLanguage(language)
+  const safeUser = userId ? String(userId).trim() : 'anon'
+  return `${safeUser}:${safeVid}:${safeLang}`
+}
+
+async function processNotesGenerationPipeline({ transcript, segments, videoId, videoTitle, language = 'english', userId = null, accessToken = null }, onEvent = null) {
   let activeManifest = null
   let lastValidProgress = 2
   let currentStage = 'initialization'
@@ -1149,6 +1173,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
   const effectiveVideoId = (videoId && /^[a-zA-Z0-9_-]{6,64}$/.test(videoId))
     ? videoId
     : 'manual_' + transcriptHash.slice(0, 12)
+  const cacheScopeId = buildScopedCacheKey(effectiveVideoId, userId, selectedLanguage)
   const displayTitle = videoTitle || 'Lecture Study Notes'
   const sourceSubjectProfile = chunkEngine.analyzeSourceSubjectProfile({ title: displayTitle, text: rawTranscript })
 
@@ -1185,17 +1210,21 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       stage: 'chunking'
     })
 
-    // Check existing session manifest to verify if transcript has changed, language switched, or if we can resume
-    const existingManifest = chunkEngine.getVideoManifest(CACHE_BASE_DIR, effectiveVideoId)
+    // Check existing session manifest (user + language scoped) to verify if transcript, language, or prompt version changed
+    const existingManifest = chunkEngine.getVideoManifest(CACHE_BASE_DIR, cacheScopeId)
     let isNewTranscript = false
 
     if (existingManifest) {
       if (existingManifest.transcriptHash && existingManifest.transcriptHash !== transcriptHash) {
         console.log(`[Manifest] Transcript changed for ${effectiveVideoId}. Old hash: ${existingManifest.transcriptHash.slice(0, 8)}, new hash: ${transcriptHash.slice(0, 8)}. Invalidating stale session cache.`)
-        chunkEngine.clearVideoCache(CACHE_BASE_DIR, effectiveVideoId)
+        chunkEngine.clearVideoCache(CACHE_BASE_DIR, effectiveVideoId, userId)
         isNewTranscript = true
       } else if (existingManifest.language && existingManifest.language !== selectedLanguage) {
         console.log(`[Manifest] Language switched for ${effectiveVideoId} from ${existingManifest.language} to ${selectedLanguage}. Initiating fresh generation in ${selectedLanguage}.`)
+        isNewTranscript = true
+      } else if (existingManifest.promptVersion !== chunkEngine.PROMPT_VERSION) {
+        console.log(`[Manifest] Prompt version updated (${existingManifest.promptVersion || 'unknown'} -> ${chunkEngine.PROMPT_VERSION}) for ${effectiveVideoId}. Invalidating stale prompt cache.`)
+        chunkEngine.clearVideoCache(CACHE_BASE_DIR, cacheScopeId)
         isNewTranscript = true
       }
     }
@@ -1205,6 +1234,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       ? existingManifest
       : {
           videoId: effectiveVideoId,
+          userId: userId || null,
           videoTitle: displayTitle,
           transcriptHash: transcriptHash,
           transcriptLength: rawTranscript.length,
@@ -1228,9 +1258,10 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
           completedAt: null
         }
 
+    activeManifest.userId = userId || activeManifest.userId || null
     activeManifest.language = selectedLanguage
     activeManifest.status = 'in_progress'
-    chunkEngine.saveVideoManifest(CACHE_BASE_DIR, effectiveVideoId, activeManifest)
+    chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
 
     // CASE 1: Transcript fits comfortably in 1 chunk (<= 47,500 chars)
     if (chunks.length === 1) {
@@ -1248,14 +1279,19 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         temporalHash: parsed.hasTimestamps ? parsed.temporalHash : null
       })
 
-      const cached = chunkEngine.getChunkCache(CACHE_BASE_DIR, effectiveVideoId, singleCacheKey)
+      const cached = chunkEngine.getChunkCache(CACHE_BASE_DIR, cacheScopeId, singleCacheKey, chunkEngine.PROMPT_VERSION)
       if (cached && typeof cached.summary === 'string' && cached.summary.trim().length > 0) {
         console.log(`[Generate Notes] Single chunk found in disk cache for ${selectedLanguage}. Reusing!`)
+        const cachedRepaired = chunkEngine.repairStructuralMarkdownArtifacts(cached.summary)
+        const cachedNotes = cachedRepaired.markdown || cached.summary
+        const cachedAudit = cached.completenessAudit || chunkEngine.auditLectureNotesCompleteness(cachedNotes, [], { subjectProfile: sourceSubjectProfile })
+
         activeManifest.status = 'completed'
         activeManifest.completedChunks = [0]
         activeManifest.language = selectedLanguage
+        activeManifest.completenessAudit = cachedAudit
         activeManifest.completedAt = new Date().toISOString()
-        chunkEngine.saveVideoManifest(CACHE_BASE_DIR, effectiveVideoId, activeManifest)
+        chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
 
         emit('chunk_completed', {
           chunkIndex: 0,
@@ -1283,11 +1319,13 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
 
         emit('coverage_audit_completed', {
           topicCoveragePercent: 100,
-          verified: true,
+          verified: cachedAudit.isAcceptable,
           missingTopicsCount: 0,
           missingFormulasCount: 0,
+          completenessIssuesCount: cachedAudit.issues.length,
+          completenessWarningsCount: cachedAudit.warnings.length,
           language: selectedLanguage,
-          message: `Topic coverage verified (single chunk, ${selectedLanguage}).`,
+          message: `Single-pass quality audit complete (${cachedAudit.isAcceptable ? 'acceptable' : `${cachedAudit.issues.length} issue(s)`}, ${selectedLanguage}).`,
           progressPercentage: 92,
           stage: 'audit'
         })
@@ -1299,13 +1337,14 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
           provider: cached.provider,
           model: cached.model,
           message: `Notes generated using ${cached.provider} (${cached.model}) in ${selectedLanguage}! (cached)`,
-          notes: cached.summary,
+          notes: cachedNotes,
           chunksProcessed: 1,
           characterCoverage: charCoverage,
           hasTimestamps: parsed.hasTimestamps,
           totalDuration: parsed.totalDuration,
-          topicCoverage: { topicCoveragePercent: 100, verified: true },
-          coverage: { coveragePercent: 100, verified: true }
+          topicCoverage: { topicCoveragePercent: 100, verified: cachedAudit.isAcceptable },
+          coverage: { coveragePercent: 100, verified: cachedAudit.isAcceptable },
+          completenessAudit: cachedAudit
         }
 
         emit('completed', {
@@ -1332,10 +1371,11 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         stage: 'extraction'
       })
 
+      const singlePromptInput = chunks[0].promptText || chunks[0].text
       const singleResult = await executeWithFallbackHierarchy({
         stageName: `Single Pass Notes (${selectedLanguage})`,
-        geminiPromptBuilder: (modelName) => buildSingleChunkMasterPrompt(chunks[0].text, displayTitle, selectedLanguage, { subjectProfile: sourceSubjectProfile }),
-        ollamaExecutor: () => callOllamaWithSubChunks(chunks[0].text, 'synthesize', { title: displayTitle, language: selectedLanguage, subjectProfile: sourceSubjectProfile }),
+        geminiPromptBuilder: (modelName) => buildSingleChunkMasterPrompt(singlePromptInput, displayTitle, selectedLanguage, { subjectProfile: sourceSubjectProfile }),
+        ollamaExecutor: () => callOllamaWithSubChunks(singlePromptInput, 'synthesize', { title: displayTitle, language: selectedLanguage, subjectProfile: sourceSubjectProfile }),
         onEvent: emit
       })
 
@@ -1343,19 +1383,26 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         throw new Error('AI generation returned empty study notes. Please try again.')
       }
 
-      const verifiedSingle = codeVerifier.verifyAndReconcileMarkdownCodeBlocks(singleResult.text)
+      const structuralRepair = chunkEngine.repairStructuralMarkdownArtifacts(singleResult.text)
+      const repairedNotes = structuralRepair.markdown || singleResult.text
+      const verifiedSingle = codeVerifier.verifyAndReconcileMarkdownCodeBlocks(repairedNotes)
       const finalSingleNotes =
         verifiedSingle && typeof verifiedSingle.markdown === 'string' && verifiedSingle.markdown.trim()
           ? verifiedSingle.markdown
-          : singleResult.text
+          : repairedNotes
 
-      chunkEngine.saveChunkCache(CACHE_BASE_DIR, effectiveVideoId, singleCacheKey, {
+      const singleCompletenessAudit = chunkEngine.auditLectureNotesCompleteness(finalSingleNotes, [], { subjectProfile: sourceSubjectProfile })
+      singleCompletenessAudit.codeVerification = verifiedSingle?.reports || []
+      singleCompletenessAudit.repairsApplied = structuralRepair.repairsApplied
+
+      chunkEngine.saveChunkCache(CACHE_BASE_DIR, cacheScopeId, singleCacheKey, {
         index: 0,
         total: 1,
         language: selectedLanguage,
         provider: singleResult.provider,
         model: singleResult.model,
         summary: finalSingleNotes,
+        completenessAudit: singleCompletenessAudit,
         timeStart: chunks[0].timeStart,
         timeEnd: chunks[0].timeEnd,
         timeDuration: chunks[0].timeDuration,
@@ -1368,8 +1415,9 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       activeManifest.language = selectedLanguage
       activeManifest.provider = singleResult.provider
       activeManifest.model = singleResult.model
+      activeManifest.completenessAudit = singleCompletenessAudit
       activeManifest.completedAt = new Date().toISOString()
-      chunkEngine.saveVideoManifest(CACHE_BASE_DIR, effectiveVideoId, activeManifest)
+      chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
 
       emit('chunk_completed', {
         chunkIndex: 0,
@@ -1397,14 +1445,29 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
 
       emit('coverage_audit_completed', {
         topicCoveragePercent: 100,
-        verified: true,
+        verified: singleCompletenessAudit.isAcceptable,
         missingTopicsCount: 0,
         missingFormulasCount: 0,
+        completenessIssuesCount: singleCompletenessAudit.issues.length,
+        completenessWarningsCount: singleCompletenessAudit.warnings.length,
         language: selectedLanguage,
-        message: `Topic coverage verified (single chunk, ${selectedLanguage}).`,
+        message: `Single-pass quality audit complete (${singleCompletenessAudit.isAcceptable ? 'acceptable' : `${singleCompletenessAudit.issues.length} issue(s)`}, ${selectedLanguage}).`,
         progressPercentage: 92,
         stage: 'audit'
       })
+
+      let autoVisualKnowledgeManifest = null
+      if (userId) {
+        try {
+          autoVisualKnowledgeManifest = await runDeterministicVisualSyncIfPresent({
+            notesText: finalSingleNotes,
+            videoId: effectiveVideoId,
+            userId,
+            accessToken,
+            transcriptSegments: parsed.segments
+          })
+        } catch (_) {}
+      }
 
       const finalResult = {
         success: true,
@@ -1416,8 +1479,12 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         notes: finalSingleNotes,
         chunksProcessed: 1,
         characterCoverage: charCoverage,
-        topicCoverage: { topicCoveragePercent: 100, verified: true },
-        coverage: { coveragePercent: 100, verified: true }
+        hasTimestamps: parsed.hasTimestamps,
+        totalDuration: parsed.totalDuration,
+        topicCoverage: { topicCoveragePercent: 100, verified: singleCompletenessAudit.isAcceptable },
+        coverage: { coveragePercent: 100, verified: singleCompletenessAudit.isAcceptable },
+        completenessAudit: singleCompletenessAudit,
+        visualKnowledgeManifest: autoVisualKnowledgeManifest
       }
 
       emit('completed', {
@@ -1474,7 +1541,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       })
 
       // Check cache for this chunk
-      const cached = chunkEngine.getChunkCache(CACHE_BASE_DIR, effectiveVideoId, chunkCacheKey)
+      const cached = chunkEngine.getChunkCache(CACHE_BASE_DIR, cacheScopeId, chunkCacheKey, chunkEngine.PROMPT_VERSION)
       if (cached) {
         console.log(`[Generate Notes] Chunk ${chunk.index + 1}/${chunks.length} found in disk cache (${selectedLanguage}). Reusing!`)
         chunkResults[i] = cached
@@ -1505,11 +1572,12 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
 
       // Not cached: Process through AI fallback hierarchy with failure isolation
       const prevContext = previousTopicContext || ''
+      const chunkPromptInput = chunk.promptText || chunk.text
       try {
         const chunkResult = await executeWithFallbackHierarchy({
           stageName: `Chunk ${chunk.index + 1}/${chunks.length} (${selectedLanguage})`,
-          geminiPromptBuilder: (modelName) => chunkEngine.buildChunkExtractionPrompt(chunk.text, chunk.index, chunks.length, prevContext, selectedLanguage, displayTitle, { subjectProfile: sourceSubjectProfile }),
-          ollamaExecutor: () => callOllamaWithSubChunks(chunk.text, 'extract', { title: displayTitle, language: selectedLanguage, subjectProfile: sourceSubjectProfile }),
+          geminiPromptBuilder: (modelName) => chunkEngine.buildChunkExtractionPrompt(chunkPromptInput, chunk.index, chunks.length, prevContext, selectedLanguage, displayTitle, { subjectProfile: sourceSubjectProfile }),
+          ollamaExecutor: () => callOllamaWithSubChunks(chunkPromptInput, 'extract', { title: displayTitle, language: selectedLanguage, subjectProfile: sourceSubjectProfile }),
           onEvent: emit
         })
 
@@ -1537,7 +1605,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         }
 
         // Atomically cache successfully completed chunk
-        chunkEngine.saveChunkCache(CACHE_BASE_DIR, effectiveVideoId, chunkCacheKey, chunkRecord)
+        chunkEngine.saveChunkCache(CACHE_BASE_DIR, cacheScopeId, chunkCacheKey, chunkRecord)
         chunkResults[i] = chunkRecord
 
         // Update session manifest
@@ -1560,7 +1628,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
           activeManifest.selectedModels.push(chunkResult.model)
         }
         activeManifest.failedChunks = activeManifest.failedChunks.filter(idx => idx !== i)
-        chunkEngine.saveVideoManifest(CACHE_BASE_DIR, effectiveVideoId, activeManifest)
+        chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
 
         emit('chunk_completed', {
           chunkIndex: chunk.index,
@@ -1588,7 +1656,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         if (!activeManifest.failedChunks.includes(i)) {
           activeManifest.failedChunks.push(i)
         }
-        chunkEngine.saveVideoManifest(CACHE_BASE_DIR, effectiveVideoId, activeManifest)
+        chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
         throw chunkErr
       }
     }
@@ -1715,7 +1783,8 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
         finalNotes,
         topicCoverageReport.missingTopics,
         topicCoverageReport.missingFormulas,
-        chunkResults
+        chunkResults,
+        { language: selectedLanguage }
       )
 
       if (recoveryOutcome.recoveredCount > 0) {
@@ -1737,7 +1806,12 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       }
     }
 
-    // Step 4b: Verify/reconcile Python syntax & deterministic Expected Output traces before final audit
+    // Step 4b: Repair structural fences/delimiters and verify Python syntax
+    const multiStructuralRepair = chunkEngine.repairStructuralMarkdownArtifacts(finalNotes)
+    if (multiStructuralRepair && multiStructuralRepair.markdown) {
+      finalNotes = multiStructuralRepair.markdown
+    }
+
     const codeVerification = codeVerifier.verifyAndReconcileMarkdownCodeBlocks(finalNotes)
     if (codeVerification && typeof codeVerification.markdown === 'string' && codeVerification.markdown.trim()) {
       finalNotes = codeVerification.markdown
@@ -1750,6 +1824,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
     // Step 5: Phase 9B Deep Completeness & Quality Audit
     const completenessAudit = chunkEngine.auditLectureNotesCompleteness(finalNotes, allInventories, { subjectProfile: sourceSubjectProfile })
     completenessAudit.codeVerification = codeVerification.reports || []
+    completenessAudit.repairsApplied = multiStructuralRepair?.repairsApplied || []
     console.log(`[Generate Notes] Phase 9B Completeness Audit: acceptable=${completenessAudit.isAcceptable}, issues=${completenessAudit.issues.length}, warnings=${completenessAudit.warnings.length}`)
 
     // Save Video Session Manifest
@@ -1761,7 +1836,20 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
     activeManifest.topicCoverage = topicCoverageReport
     activeManifest.completenessAudit = completenessAudit
     activeManifest.completedAt = new Date().toISOString()
-    chunkEngine.saveVideoManifest(CACHE_BASE_DIR, effectiveVideoId, activeManifest)
+    chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
+
+    let autoVisualKnowledgeManifest = null
+    if (userId) {
+      try {
+        autoVisualKnowledgeManifest = await runDeterministicVisualSyncIfPresent({
+          notesText: finalNotes,
+          videoId: effectiveVideoId,
+          userId,
+          accessToken,
+          transcriptSegments: parsed.segments
+        })
+      } catch (_) {}
+    }
 
     const finalResult = {
       success: true,
@@ -1777,7 +1865,8 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       totalDuration: parsed.totalDuration,
       topicCoverage: topicCoverageReport,
       coverage: topicCoverageReport,
-      completenessAudit
+      completenessAudit,
+      visualKnowledgeManifest: autoVisualKnowledgeManifest
     }
 
     emit('completed', {
@@ -1795,7 +1884,7 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
       activeManifest.error = error.message || String(error)
       activeManifest.updatedAt = new Date().toISOString()
       try {
-        chunkEngine.saveVideoManifest(CACHE_BASE_DIR, effectiveVideoId, activeManifest)
+        chunkEngine.saveVideoManifest(CACHE_BASE_DIR, cacheScopeId, activeManifest)
       } catch (manifestErr) {
         console.warn('[Pipeline] Could not update manifest on error:', manifestErr.message)
       }
@@ -1819,6 +1908,62 @@ async function processNotesGenerationPipeline({ transcript, segments, videoId, v
  * Resolves transcript input or falls back to authenticated user-scoped persistent cache,
  * and records language provenance cleanly for reuse across English and Hinglish generation.
  */
+async function runDeterministicVisualSyncIfPresent({ notesText, videoId, userId, accessToken = null, transcriptSegments = [] }) {
+  if (!userId || !videoId || !notesText || !slideStorage.validateVideoId(videoId)) return null
+  const useSupabase = Boolean(accessToken && supabaseStorage.isSupabaseStorageActive())
+  const snipsManifest = useSupabase
+    ? await supabaseStorage.getSnipManifestRemote(accessToken, videoId, userId)
+    : snipStorage.getSnipManifest(CACHE_BASE_DIR, videoId, userId)
+  const slideManifest = useSupabase
+    ? await supabaseStorage.getSlideManifestRemote(accessToken, videoId, userId)
+    : slideStorage.getSlideManifest(CACHE_BASE_DIR, videoId, userId)
+  let slideSyncManifest = useSupabase
+    ? await supabaseStorage.getSlideSyncManifestRemote(accessToken, videoId, userId)
+    : slideSynchronizer.getSlideSyncManifest(CACHE_BASE_DIR, videoId, userId)
+  const visualManifest = useSupabase
+    ? await supabaseStorage.getVisualManifestRemote(accessToken, videoId, userId)
+    : visualAnalyzer.getVisualManifest(CACHE_BASE_DIR, videoId, userId)
+
+  const hasSnips = Boolean(snipsManifest?.snips?.length)
+  const hasSlides = Boolean(slideManifest?.slides?.length || slideSyncManifest?.results?.length)
+  const hasFrames = Boolean(visualManifest?.items?.length)
+  if (!hasSnips && !hasSlides && !hasFrames) return null
+
+  const normalizedSegments = Array.isArray(transcriptSegments) && transcriptSegments.length > 0
+    ? chunkEngine.normalizeTranscriptSegments(transcriptSegments)
+    : []
+
+  if (slideManifest?.slides?.length && !slideSyncManifest && normalizedSegments.length > 0) {
+    slideSyncManifest = slideSynchronizer.synchronizeSlidesWithTranscript({
+      slideManifest,
+      transcriptSegments: normalizedSegments,
+      videoId,
+      userId
+    })
+    if (useSupabase) {
+      await supabaseStorage.saveSlideSyncManifestRemote(accessToken, videoId, userId, slideSyncManifest)
+    } else {
+      slideSynchronizer.saveSlideSyncManifest(CACHE_BASE_DIR, videoId, userId, slideSyncManifest)
+    }
+  }
+
+  const manifest = visualKnowledgeSync.synchronizeVisualKnowledge({
+    notesText,
+    videoId,
+    userId,
+    transcriptSegments: normalizedSegments,
+    slideSyncManifest,
+    slideManifest,
+    snipsManifest,
+    visualManifest,
+    baseCacheDir: CACHE_BASE_DIR
+  })
+  if (useSupabase) {
+    await supabaseStorage.saveVisualKnowledgeManifestRemote(accessToken, videoId, userId, manifest)
+  }
+  return manifest
+}
+
 async function resolveTranscriptForGeneration({ transcript, segments, videoId, selectedLanguage, req }) {
   let rawTranscript = typeof transcript === 'string' ? transcript.trim() : ''
   let activeSegments = Array.isArray(segments) ? segments : []
@@ -1896,26 +2041,27 @@ app.post('/api/youtube/generate-notes', requireAuth, aiApiLimiter, async (req, r
     }
 
     const { parsed, effectiveVideoId } = resolved
+    const jobKey = buildScopedActiveJobKey(effectiveVideoId, req.user?.id, selectedLanguage)
 
-    // In-flight concurrency check: reject concurrent identical requests
-    if (activeJobs.has(effectiveVideoId)) {
+    // In-flight concurrency check: reject concurrent identical requests for this user & language
+    if (activeJobs.has(jobKey)) {
       return res.status(409).json({
         success: false,
-        message: `A job for video ID "${effectiveVideoId}" is already currently running. Please wait for it to complete.`,
+        message: `A job for video ID "${effectiveVideoId}" in ${selectedLanguage} is already currently running. Please wait for it to complete.`,
         videoId: effectiveVideoId
       })
     }
 
-    activeJobs.set(effectiveVideoId, { videoId: effectiveVideoId, startTime: Date.now() })
+    activeJobs.set(jobKey, { videoId: effectiveVideoId, userId: req.user?.id || null, language: selectedLanguage, startTime: Date.now() })
 
     try {
       const result = await processNotesGenerationPipeline(
-        { transcript: parsed.text, segments: parsed.segments, videoId: effectiveVideoId, videoTitle, language: selectedLanguage },
+        { transcript: parsed.text, segments: parsed.segments, videoId: effectiveVideoId, videoTitle, language: selectedLanguage, userId: req.user?.id || null, accessToken: req.accessToken || null },
         null
       )
       return res.json(result)
     } finally {
-      activeJobs.delete(effectiveVideoId)
+      activeJobs.delete(jobKey)
     }
 
   } catch (error) {
@@ -1954,12 +2100,13 @@ app.post('/api/youtube/generate-notes-stream', requireAuth, aiApiLimiter, async 
   }
 
   const { parsed, effectiveVideoId } = resolved
+  const jobKey = buildScopedActiveJobKey(effectiveVideoId, req.user?.id, selectedLanguage)
 
-  // Duplicate Job Protection: Return 409 Conflict if this video is already being processed
-  if (activeJobs.has(effectiveVideoId)) {
+  // Duplicate Job Protection: Return 409 Conflict if this user's video/language job is already running
+  if (activeJobs.has(jobKey)) {
     return res.status(409).json({
       success: false,
-      message: `A job for video ID "${effectiveVideoId}" is already currently running. Please wait for it to complete.`,
+      message: `A job for video ID "${effectiveVideoId}" in ${selectedLanguage} is already currently running. Please wait for it to complete.`,
       videoId: effectiveVideoId
     })
   }
@@ -2006,10 +2153,12 @@ app.post('/api/youtube/generate-notes-stream', requireAuth, aiApiLimiter, async 
   // Register in active jobs
   const jobInfo = {
     videoId: effectiveVideoId,
+    userId: req.user?.id || null,
+    language: selectedLanguage,
     startTime: Date.now(),
     clientConnected: true
   }
-  activeJobs.set(effectiveVideoId, jobInfo)
+  activeJobs.set(jobKey, jobInfo)
 
   // Client disconnect handling: keep job in activeJobs while background processing continues
   res.on('close', () => {
@@ -2020,13 +2169,13 @@ app.post('/api/youtube/generate-notes-stream', requireAuth, aiApiLimiter, async 
       clearInterval(heartbeatTimer)
       // NOTE: Do not remove from activeJobs here.
       // The background pipeline continues processing chunks and caching them safely.
-      // activeJobs.delete(effectiveVideoId) will be called when the pipeline completes in the finally block.
+      // activeJobs.delete(jobKey) will be called when the pipeline completes in the finally block.
     }
   })
 
   try {
     await processNotesGenerationPipeline(
-      { transcript: parsed.text, segments: parsed.segments, videoId: effectiveVideoId, videoTitle, language: selectedLanguage },
+      { transcript: parsed.text, segments: parsed.segments, videoId: effectiveVideoId, videoTitle, language: selectedLanguage, userId: req.user?.id || null, accessToken: req.accessToken || null },
       sendEvent
     )
   } catch (streamErr) {
@@ -2034,7 +2183,7 @@ app.post('/api/youtube/generate-notes-stream', requireAuth, aiApiLimiter, async 
     // The error event is already sent by processNotesGenerationPipeline emit('error')
   } finally {
     clearInterval(heartbeatTimer)
-    activeJobs.delete(effectiveVideoId)
+    activeJobs.delete(jobKey)
     if (!res.writableEnded) {
       res.end()
     }
@@ -2316,16 +2465,38 @@ app.post('/api/youtube/direct-video/generate-stream', requireAuth, aiApiLimiter,
   }
 })
 
-// Query session manifest / job status for a video
-app.get('/api/youtube/job-status/:videoId', (req, res) => {
+// Query user-scoped session manifest / job status for a video (strictly authenticated)
+app.get('/api/youtube/job-status/:videoId', requireAuth, (req, res) => {
   const { videoId } = req.params
-  const manifest = chunkEngine.getVideoManifest(CACHE_BASE_DIR, videoId)
+  if (!videoId || !/^[a-zA-Z0-9_-]{1,128}$/.test(String(videoId))) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid video ID.'
+    })
+  }
+
+  const userId = req.user.id
+  const candidateLangs = req.query.language
+    ? [validateLanguage(req.query.language)]
+    : ['english', 'hinglish']
+
+  let manifest = null
+  for (const lang of candidateLangs) {
+    const scopeId = buildScopedCacheKey(videoId, userId, lang)
+    const found = chunkEngine.getVideoManifest(CACHE_BASE_DIR, scopeId)
+    if (found && (!found.userId || found.userId === userId)) {
+      manifest = found
+      break
+    }
+  }
+
   if (!manifest) {
     return res.status(404).json({
       success: false,
       message: 'No active or completed job manifest found for this video ID.'
     })
   }
+
   res.json({
     success: true,
     manifest
@@ -2362,6 +2533,7 @@ app.post('/api/frames/extract', requireAuth, videoUpload.single('videoFile'), as
     const sampleInterval = req.body.sampleInterval ? parseFloat(req.body.sampleInterval) : frameExtractor.DEFAULT_SAMPLE_INTERVAL
     const maxFrames = req.body.maxFrames ? parseInt(req.body.maxFrames, 10) : frameExtractor.DEFAULT_MAX_FRAMES
     const dedupThreshold = req.body.dedupThreshold !== undefined ? parseInt(req.body.dedupThreshold, 10) : frameExtractor.DEFAULT_DEDUP_THRESHOLD
+    const sceneDetect = req.body.sceneDetect !== 'false' && req.body.sceneDetect !== false
 
     const manifest = await frameExtractor.extractVideoFrames(
       videoPath,
@@ -2369,9 +2541,11 @@ app.post('/api/frames/extract', requireAuth, videoUpload.single('videoFile'), as
       {
         cacheDir: CACHE_BASE_DIR,
         userId,
+        allowedBaseDir: !videoFile ? path.resolve(CACHE_BASE_DIR, 'uploads') : undefined,
         sampleInterval,
         maxFrames,
-        dedupThreshold
+        dedupThreshold,
+        sceneDetect
       }
     )
 
@@ -2553,26 +2727,61 @@ app.post('/api/visual/analyze', requireAuth, aiApiLimiter, async (req, res) => {
         if (downloaded && downloaded.buffer) {
           const tempPath = path.join(tempFrameDir, path.basename(frame.filename))
           fs.writeFileSync(tempPath, downloaded.buffer)
-          hydratedFrames.push({ ...frame, path: tempPath })
+          hydratedFrames.push({ ...frame, path: tempPath, framePath: tempPath })
         }
       }
     }
 
-    // 2. Load transcript segments if available from chunks manifest
-    let transcriptSegments = options.segments || []
-    let topics = options.topics || []
+    // 2. Load transcript segments and topics from user-scoped persistent cache / chunk manifest
+    let transcriptSegments = Array.isArray(options.segments) ? options.segments : []
+    let topics = Array.isArray(options.topics) ? options.topics : []
 
     if (transcriptSegments.length === 0) {
-      const chunkManifest = chunkEngine.getVideoManifest(CACHE_BASE_DIR, safeVid)
-      if (chunkManifest && chunkManifest.topicCoverage && Array.isArray(chunkManifest.topicCoverage.allTopics)) {
-        topics = chunkManifest.topicCoverage.allTopics
+      try {
+        const cachedTranscript = await transcriptService.getCachedTranscriptRecord({
+          videoId: safeVid,
+          userId,
+          accessToken: req.accessToken,
+          cacheBaseDir: CACHE_BASE_DIR
+        })
+        if (cachedTranscript && Array.isArray(cachedTranscript.segments) && cachedTranscript.segments.length > 0) {
+          transcriptSegments = cachedTranscript.segments
+        }
+      } catch (_) {}
+    }
+
+    if (topics.length === 0) {
+      for (const candidateLang of ['english', 'hinglish']) {
+        const scopedKey = buildScopedCacheKey(safeVid, userId, candidateLang)
+        const chunkManifest = chunkEngine.getVideoManifest(CACHE_BASE_DIR, scopedKey)
+        if (chunkManifest && chunkManifest.topicCoverage && Array.isArray(chunkManifest.topicCoverage.allTopics)) {
+          topics = chunkManifest.topicCoverage.allTopics
+          break
+        }
       }
     }
 
-    // 3. Select active vision model
+    // 3. Select active vision model with automatic backup Vision fallback
     const activeVisionModel = options.modelId || PRIMARY_GEMINI_MODEL
-    const modelExecutor = async (multimodalPayload, modelId) => {
-      return await callGeminiModelWithBackoff(modelId, multimodalPayload)
+    const visionModels = [
+      activeVisionModel,
+      ...BACKUP_GEMINI_MODELS.filter((m) => m !== activeVisionModel && visualAnalyzer.isVisionCapableModel(m))
+    ]
+    const modelExecutor = async (multimodalPayload, requestedModelId) => {
+      const ordered = [
+        requestedModelId || activeVisionModel,
+        ...visionModels.filter((m) => m !== (requestedModelId || activeVisionModel))
+      ]
+      let lastErr = null
+      for (const candidateModel of ordered) {
+        if (dailyExhaustedModels.has(candidateModel)) continue
+        try {
+          return await callGeminiModelWithBackoff(candidateModel, multimodalPayload)
+        } catch (err) {
+          lastErr = err
+        }
+      }
+      throw lastErr || new Error('All Gemini Vision models failed or exhausted.')
     }
 
     let visualManifest
@@ -2969,9 +3178,32 @@ app.post('/api/slides/:videoId/sync', requireAuth, async (req, res) => {
       })
     }
 
-    let segments = req.body.transcriptSegments || []
-    if ((!segments || segments.length === 0) && req.body.transcript) {
-      segments = chunkEngine.parseTranscriptInput(req.body.transcript)
+    let rawInput = req.body
+    if (req.body && !Array.isArray(req.body)) {
+      if (Array.isArray(req.body.transcriptSegments) && req.body.transcriptSegments.length > 0) {
+        rawInput = req.body.transcriptSegments
+      } else if (Array.isArray(req.body.segments) && req.body.segments.length > 0) {
+        rawInput = req.body.segments
+      } else if (req.body.transcript) {
+        rawInput = req.body.transcript
+      } else if (req.body.text) {
+        rawInput = req.body.text
+      }
+    }
+
+    const parsedInput = chunkEngine.parseTranscriptInput(rawInput)
+    let segments = Array.isArray(parsedInput.segments) ? parsedInput.segments : []
+
+    // Support plain text transcripts cleanly by synthesizing pseudo-timed segments when raw text has no timestamps
+    if (segments.length === 0 && parsedInput.text && parsedInput.text.trim()) {
+      const sentences = parsedInput.text.match(/[^.!?\n]+[.!?\n]*/g) || [parsedInput.text]
+      segments = sentences
+        .map((sentence, idx) => ({
+          text: sentence.trim(),
+          start: idx * 15,
+          duration: 15
+        }))
+        .filter((seg) => seg.text.length > 0)
     }
 
     if (!Array.isArray(segments) || segments.length === 0) {
@@ -3039,6 +3271,9 @@ app.post('/api/visual-knowledge/:videoId/sync', requireAuth, async (req, res) =>
     const snipsManifest = useSupabase
       ? await supabaseStorage.getSnipManifestRemote(req.accessToken, videoId, userId)
       : snipStorage.getSnipManifest(CACHE_BASE_DIR, videoId, userId)
+    const slideManifest = useSupabase
+      ? await supabaseStorage.getSlideManifestRemote(req.accessToken, videoId, userId)
+      : slideStorage.getSlideManifest(CACHE_BASE_DIR, videoId, userId)
     const slideSyncManifest = useSupabase
       ? await supabaseStorage.getSlideSyncManifestRemote(req.accessToken, videoId, userId)
       : slideSynchronizer.getSlideSyncManifest(CACHE_BASE_DIR, videoId, userId)
@@ -3059,6 +3294,7 @@ app.post('/api/visual-knowledge/:videoId/sync', requireAuth, async (req, res) =>
       userId,
       transcriptSegments: normalizedSegments,
       slideSyncManifest,
+      slideManifest,
       snipsManifest,
       visualManifest,
       baseCacheDir: CACHE_BASE_DIR

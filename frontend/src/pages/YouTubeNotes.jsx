@@ -44,6 +44,12 @@ import {
   generateYoutubeNotesStream,
   getJobStatus,
   getVideoVisualManifest,
+  getSlideManifest,
+  getSlideSyncManifest,
+  getVisualKnowledgeManifest,
+  syncVisualKnowledge,
+  extractFramesFromVideo,
+  analyzeVisualFrames,
   extractYoutubeVideoId,
   extractNotesMarkdown
 } from '../services/backend'
@@ -94,6 +100,8 @@ export function YouTubeNotes() {
   const [visualManifest, setVisualManifest] = useState(null)
   const [slideManifest, setSlideManifest] = useState(null)
   const [slideSyncManifest, setSlideSyncManifest] = useState(null)
+  const [visualKnowledgeManifest, setVisualKnowledgeManifest] = useState(null)
+  const [syncingVisuals, setSyncingVisuals] = useState(false)
 
   // Split Workspace Right Panel Tabs: 'progress' | 'notes' | 'transcript'
   const [activeTab, setActiveTab] = useState('notes')
@@ -101,6 +109,45 @@ export function YouTubeNotes() {
   // Left Panel Expandable Sections
   const [isSlidesOpen, setIsSlidesOpen] = useState(false)
   const [isSnipToolOpen, setIsSnipToolOpen] = useState(false)
+  const [isLocalVideoOpen, setIsLocalVideoOpen] = useState(false)
+  const [extractingFrames, setExtractingFrames] = useState(false)
+  const [analyzingVisuals, setAnalyzingVisuals] = useState(false)
+  const [frameExtractStatus, setFrameExtractStatus] = useState(null)
+  const localVideoInputRef = useRef(null)
+
+  const handleLocalVideoFrameUpload = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file || !result?.videoId) return
+
+    setError('')
+    setFrameExtractStatus(null)
+    setExtractingFrames(true)
+    try {
+      const formData = new FormData()
+      formData.append('videoFile', file)
+      formData.append('videoId', result.videoId)
+      const frameManifest = await extractFramesFromVideo(formData)
+      setExtractingFrames(false)
+      setAnalyzingVisuals(true)
+      const vManifest = await analyzeVisualFrames(result.videoId, {
+        segments: transcriptSegments
+      })
+      setVisualManifest(vManifest)
+      setFrameExtractStatus({
+        type: 'success',
+        message: `Extracted ${frameManifest?.totalFramesExtracted || 0} keyframes and analyzed ${vManifest?.analyzedCount || 0} frames with Vision AI.`
+      })
+    } catch (err) {
+      setFrameExtractStatus({
+        type: 'error',
+        message: err.message || 'Could not extract or analyze frames from uploaded video.'
+      })
+    } finally {
+      setExtractingFrames(false)
+      setAnalyzingVisuals(false)
+    }
+  }
 
   // Generation Mode: Transcript-Based only (Gemini Direct Video temporarily disabled)
   const generationMode = 'transcript'
@@ -300,6 +347,7 @@ export function YouTubeNotes() {
       setVisualManifest(null)
       setSlideManifest(null)
       setSlideSyncManifest(null)
+      setVisualKnowledgeManifest(null)
     }
     setProgress((prev) => ({
       ...prev,
@@ -835,6 +883,7 @@ export function YouTubeNotes() {
       durationMs: rawPayload?.durationMs || rawPayload?.elapsedMs || null,
       characterCoverage: rawPayload?.characterCoverage || null,
       topicCoverage: rawPayload?.topicCoverage || null,
+      completenessAudit: rawPayload?.completenessAudit || null,
       videoId: resolvedVid,
       persisted: false
     }
@@ -846,11 +895,29 @@ export function YouTubeNotes() {
 
     if (resolvedVid) {
       localStorage.setItem(`youtube_notes_language_${resolvedVid}`, resolvedLanguage)
-      getVideoVisualManifest(resolvedVid)
-        .then((manifest) => {
-          if (manifest) setVisualManifest(manifest)
-        })
-        .catch(() => {})
+      if (rawPayload?.visualKnowledgeManifest) {
+        setVisualKnowledgeManifest(rawPayload.visualKnowledgeManifest)
+      }
+      Promise.allSettled([
+        getVideoVisualManifest(resolvedVid),
+        getSlideSyncManifest(resolvedVid),
+        rawPayload?.visualKnowledgeManifest ? Promise.resolve(rawPayload.visualKnowledgeManifest) : getVisualKnowledgeManifest(resolvedVid)
+      ]).then(([vRes, sRes, vkRes]) => {
+        const nextVisualManifest = vRes.status === 'fulfilled' ? vRes.value : null
+        const nextSlideSync = sRes.status === 'fulfilled' ? sRes.value : null
+        const nextVisualKnowledge = vkRes.status === 'fulfilled' ? vkRes.value : null
+        if (nextVisualManifest) setVisualManifest(nextVisualManifest)
+        if (nextSlideSync) setSlideSyncManifest(nextSlideSync)
+        if (nextVisualKnowledge) {
+          setVisualKnowledgeManifest(nextVisualKnowledge)
+        } else if (nextVisualManifest || nextSlideSync || slideSyncManifest || visualManifest) {
+          syncVisualKnowledge(resolvedVid, { notesText: validNotes, transcriptSegments })
+            .then((res) => {
+              if (res?.manifest) setVisualKnowledgeManifest(res.manifest)
+            })
+            .catch(() => {})
+        }
+      }).catch(() => {})
     }
 
     setProgress((prev) => ({
@@ -917,9 +984,6 @@ export function YouTubeNotes() {
     setActiveSavedNoteId(null)
     setSaveStatus('idle')
     setSaveStatusMessage('')
-    setVisualManifest(null)
-    setSlideManifest(null)
-    setSlideSyncManifest(null)
     setLoading(true)
 
     // Switch right panel to Live Progress tab immediately
@@ -1646,6 +1710,79 @@ export function YouTubeNotes() {
               )}
             </div>
           )}
+
+          {/* Compact Docked Tool 3: Local Video Frame & Vision Extraction */}
+          {result?.videoId && (
+            <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden transition-all">
+              <button
+                type="button"
+                onClick={() => setIsLocalVideoOpen((prev) => !prev)}
+                className="w-full flex items-center justify-between p-4 bg-slate-50/80 hover:bg-slate-100/80 text-left transition-colors cursor-pointer"
+                aria-expanded={isLocalVideoOpen}
+              >
+                <div className="flex items-center gap-2.5">
+                  <div className="p-1.5 rounded-lg bg-purple-100 text-purple-700">
+                    <Video className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-800">
+                      Local Video Keyframes &amp; Vision OCR
+                    </h3>
+                    <p className="text-[11px] text-slate-500">
+                      Upload an authorized .mp4/.webm recording for FFmpeg scene extraction
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {visualManifest?.analyzedCount > 0 && (
+                    <Badge variant="success" size="sm">
+                      {visualManifest.analyzedCount} Frames Analyzed
+                    </Badge>
+                  )}
+                  {isLocalVideoOpen ? (
+                    <ChevronUp className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-400" />
+                  )}
+                </div>
+              </button>
+
+              {isLocalVideoOpen && (
+                <div className="p-4 sm:p-5 border-t border-slate-100 space-y-3 animate-in fade-in duration-200">
+                  <input
+                    ref={localVideoInputRef}
+                    type="file"
+                    accept=".mp4,.webm,.mov,.m4v"
+                    onChange={handleLocalVideoFrameUpload}
+                    className="hidden"
+                    aria-label="Upload local lecture video for frame extraction"
+                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => localVideoInputRef.current?.click()}
+                      isLoading={extractingFrames || analyzingVisuals}
+                      disabled={extractingFrames || analyzingVisuals}
+                      icon={<Upload className="w-3.5 h-3.5" />}
+                    >
+                      {extractingFrames
+                        ? 'Extracting Keyframes...'
+                        : analyzingVisuals
+                        ? 'Analyzing Frames...'
+                        : 'Upload Video & Extract Visuals'}
+                    </Button>
+                  </div>
+                  {frameExtractStatus && (
+                    <p className={`text-xs leading-relaxed ${frameExtractStatus.type === 'error' ? 'text-rose-700' : 'text-emerald-700'}`}>
+                      {frameExtractStatus.message}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* =====================================================================
@@ -1802,6 +1939,36 @@ export function YouTubeNotes() {
                       <Button
                         variant="secondary"
                         size="sm"
+                        onClick={async () => {
+                          const targetVid = result?.videoId || videoInfo?.id || extractYoutubeVideoId(youtubeUrl)
+                          if (!targetVid || !aiNotes) return
+                          setSyncingVisuals(true)
+                          try {
+                            const [sSyncRes, vkRes] = await Promise.allSettled([
+                              getSlideSyncManifest(targetVid),
+                              syncVisualKnowledge(targetVid, { notesText: aiNotes, transcriptSegments })
+                            ])
+                            if (sSyncRes.status === 'fulfilled' && sSyncRes.value) setSlideSyncManifest(sSyncRes.value)
+                            if (vkRes.status === 'fulfilled' && vkRes.value?.manifest) {
+                              setVisualKnowledgeManifest(vkRes.value.manifest)
+                              setSuccessMsg(`Synchronized ${vkRes.value.manifest.matchedCount || 0} visual(s) with Study Notes.`)
+                            }
+                          } catch (syncErr) {
+                            setError(syncErr?.message || 'Could not synchronize visuals with notes.')
+                          } finally {
+                            setSyncingVisuals(false)
+                          }
+                        }}
+                        isLoading={syncingVisuals}
+                        icon={<Layers className="w-3.5 h-3.5" />}
+                        title="Align uploaded slides, snips, and extracted frames with Study Notes sections"
+                      >
+                        Sync Visuals
+                      </Button>
+
+                      <Button
+                        variant="secondary"
+                        size="sm"
                         onClick={handleCopyNotes}
                         icon={<Copy className="w-3.5 h-3.5" />}
                       >
@@ -1827,6 +1994,24 @@ export function YouTubeNotes() {
                       <Button variant="secondary" size="sm" onClick={handleSaveAiNotes} isLoading={savingNotes}>
                         Retry Save
                       </Button>
+                    </div>
+                  )}
+
+                  {/* Subtle Completeness / Quality Audit Notice */}
+                  {(aiMeta?.completenessAudit?.warnings?.length > 0 || aiMeta?.completenessAudit?.issues?.length > 0) && (
+                    <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 text-xs space-y-1 print:hidden">
+                      <span className="font-semibold text-slate-800 block">
+                        Quality Check Notice ({(aiMeta.completenessAudit.issues?.length || 0) + (aiMeta.completenessAudit.warnings?.length || 0)} note item(s)):
+                      </span>
+                      <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-600">
+                        {[...(aiMeta.completenessAudit.issues || []), ...(aiMeta.completenessAudit.warnings || [])]
+                          .slice(0, 4)
+                          .map((item, wIdx) => (
+                            <li key={wIdx}>
+                              {typeof item === 'string' ? item : item?.message || item?.type || 'Formatting check notice'}
+                            </li>
+                          ))}
+                      </ul>
                     </div>
                   )}
 
@@ -1879,6 +2064,7 @@ export function YouTubeNotes() {
                       videoId={result?.videoId || videoInfo?.id || extractYoutubeVideoId(youtubeUrl)}
                       visualManifest={visualManifest}
                       slideSyncManifest={slideSyncManifest}
+                      visualKnowledgeManifest={visualKnowledgeManifest}
                       onSeekTo={seekPlayerTo}
                     />
                   </div>
@@ -2221,8 +2407,12 @@ export function YouTubeNotes() {
                 ref={transcriptTextareaRef}
                 value={transcript}
                 onChange={(e) => {
-                  setTranscript(e.target.value)
-                  setTranscriptSegments([])
+                  const nextText = e.target.value
+                  const prevLen = (transcript || '').length
+                  setTranscript(nextText)
+                  if (!nextText.trim() || (prevLen > 0 && Math.abs(nextText.length - prevLen) / prevLen > 0.35)) {
+                    setTranscriptSegments([])
+                  }
                   if (transcriptStatus?.type === 'cached' || transcriptStatus?.type === 'fetched_saved' || transcriptStatus?.type === 'saved' || transcriptStatus?.type === 'uploaded') {
                     setTranscriptStatus({
                       type: 'manual_required',

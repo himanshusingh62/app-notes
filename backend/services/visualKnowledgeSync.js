@@ -404,12 +404,21 @@ function matchVisualToNoteSections(visualRecord, sections = [], transcriptSegmen
     };
   }
 
-  // Extract visual keywords (title, description, extractedText, labels)
+  // Extract visual keywords (title, description, extractedText, AI summary, formulas, code, labels)
+  const analysis = visualRecord.analysisReference || {};
+  const formulaKeywords = Array.isArray(analysis.formulas)
+    ? analysis.formulas.join(' ')
+    : (Array.isArray(analysis.detectedFormulas) ? analysis.detectedFormulas.join(' ') : '');
+  const codeText = analysis.codeContent?.code || analysis.codeSnippet?.code || '';
   const combinedVisualText = [
     visualRecord.title || '',
     visualRecord.extractedText || '',
     visualRecord.associatedTopic || '',
-    Array.isArray(visualRecord.analysisReference?.detectedLabels) ? visualRecord.analysisReference.detectedLabels.join(' ') : ''
+    analysis.summary || analysis.visualDescription || '',
+    analysis.diagramDescription || '',
+    formulaKeywords,
+    codeText,
+    Array.isArray(analysis.detectedLabels) ? analysis.detectedLabels.join(' ') : ''
   ].join(' ');
 
   const visualSpecificKeywords = extractKeywords(combinedVisualText, { filterGeneric: true });
@@ -527,6 +536,7 @@ function synchronizeVisualKnowledge({
   userId,
   transcriptSegments = [],
   slideSyncManifest = null,
+  slideManifest = null,
   snipsManifest = null,
   visualManifest = null,
   baseCacheDir = path.resolve('backend/cache')
@@ -540,9 +550,27 @@ function synchronizeVisualKnowledge({
   const visualRecords = [];
   const seenVisualHashes = new Set();
 
+  const slideTextByNumber = new Map();
+  if (slideManifest && Array.isArray(slideManifest.slides)) {
+    for (const rawSlide of slideManifest.slides) {
+      if (rawSlide && rawSlide.slideNumber !== undefined && rawSlide.text) {
+        slideTextByNumber.set(Number(rawSlide.slideNumber), String(rawSlide.text).trim());
+      }
+    }
+  }
+
   // 1. Ingest User Snips (Phase 10D-3 & 10D-4)
   if (snipsManifest && Array.isArray(snipsManifest.snips)) {
     for (const snip of snipsManifest.snips) {
+      const dedupKey = snip.imageHash ? `hash:${snip.imageHash}` : (snip.filename ? `file:${snip.filename}` : null);
+      if (dedupKey && seenVisualHashes.has(dedupKey)) continue;
+      if (dedupKey) seenVisualHashes.add(dedupKey);
+
+      const combinedSnipText = [snip.description, snip.analysis?.extractedText]
+        .filter((part) => typeof part === 'string' && part.trim())
+        .join(' ')
+        .trim() || null;
+
       const vRec = createUnifiedVisualRecord({
         visualId: snip.snipId,
         videoId: safeVid,
@@ -555,7 +583,7 @@ function synchronizeVisualKnowledge({
         },
         originalImageReference: snip.filename,
         title: snip.title || 'User Lecture Snip',
-        extractedText: snip.description || snip.analysis?.extractedText || null,
+        extractedText: combinedSnipText,
         analysisReference: snip.analysis || null,
         timestamp: snip.timestampSeconds,
         formattedTimestamp: snip.formattedTimestamp,
@@ -569,6 +597,12 @@ function synchronizeVisualKnowledge({
   // 2. Ingest Companion PDF Slides (Phase 10B)
   if (slideSyncManifest && Array.isArray(slideSyncManifest.results)) {
     for (const slide of slideSyncManifest.results) {
+      const slideRawText = slideTextByNumber.get(Number(slide.slideNumber)) || slide.text || '';
+      const combinedSlideText = [slideRawText, slide.transcriptExcerpt]
+        .filter((part) => typeof part === 'string' && part.trim())
+        .join(' ')
+        .trim() || null;
+
       const vRec = createUnifiedVisualRecord({
         visualId: `slide_${slide.slideNumber}`,
         videoId: safeVid,
@@ -581,7 +615,7 @@ function synchronizeVisualKnowledge({
         },
         originalImageReference: slide.filename,
         title: slide.topic || `Companion Slide ${slide.slideNumber}`,
-        extractedText: slide.transcriptExcerpt || null,
+        extractedText: combinedSlideText,
         analysisReference: null,
         timestamp: slide.timestamp,
         formattedTimestamp: slide.formattedTime,
@@ -596,14 +630,20 @@ function synchronizeVisualKnowledge({
   if (visualManifest && Array.isArray(visualManifest.items)) {
     for (const frame of visualManifest.items) {
       if (frame.status === 'completed' && frame.analysis?.hasEducationalVisual) {
+        const dedupKey = frame.frameHash ? `hash:${frame.frameHash}` : (frame.filename ? `file:${frame.filename}` : null);
+        if (dedupKey && seenVisualHashes.has(dedupKey)) continue;
+        if (dedupKey) seenVisualHashes.add(dedupKey);
+
+        const resolvedFrameNum = frame.frameIndex || frame.frameNumber || frame.timestamp;
         const vRec = createUnifiedVisualRecord({
-          visualId: `frame_${frame.frameNumber || frame.timestamp}`,
+          visualId: `frame_${resolvedFrameNum}`,
           videoId: safeVid,
           userId: safeUid,
           sourceType: 'authorized_local_video_frame',
           visualType: frame.analysis.visualType || 'general_diagram',
           sourceAssetReference: {
-            frameNumber: frame.frameNumber,
+            frameNumber: frame.frameIndex || frame.frameNumber || null,
+            frameIndex: frame.frameIndex || frame.frameNumber || null,
             filename: frame.filename
           },
           originalImageReference: frame.filename,
@@ -746,20 +786,38 @@ function formatLectureVisualBlock(vRec) {
     lines.push(`> **Matching Evidence:** ${vRec.matchReasons[0]}`);
   }
 
-  // Include Phase 10D-4 AI Analysis interpretation metadata if available
+  // Include Phase 10D-4 & Phase 9D AI Analysis interpretation metadata if available
   if (vRec.analysisReference) {
     const analysis = vRec.analysisReference;
-    if (analysis.summary) {
-      lines.push(`> **AI Interpretation:** ${analysis.summary}`);
+    const summaryText = analysis.summary || analysis.visualDescription;
+    if (summaryText) {
+      lines.push(`> **AI Interpretation:** ${summaryText}`);
+    }
+    if (vRec.extractedText) {
+      lines.push(`> **Extracted Visual Text:** ${vRec.extractedText.slice(0, 400)}`);
+    } else if (analysis.extractedText) {
+      lines.push(`> **Extracted Visual Text:** ${analysis.extractedText.slice(0, 400)}`);
+    }
+    if (analysis.diagramDescription) {
+      lines.push(`> **Diagram Structure:** ${analysis.diagramDescription}`);
     }
     if (analysis.mermaidRepresentation) {
       lines.push(`>\n> \`\`\`mermaid\n${analysis.mermaidRepresentation}\n\`\`\``);
     }
+    const formulasList = Array.isArray(analysis.formulas) && analysis.formulas.length > 0
+      ? analysis.formulas
+      : (Array.isArray(analysis.detectedFormulas) ? analysis.detectedFormulas : []);
     if (analysis.latexRepresentation) {
       lines.push(`>\n> $$${analysis.latexRepresentation}$$`);
-    } else if (Array.isArray(analysis.formulas) && analysis.formulas.length > 0) {
-      lines.push(`>\n> $$${analysis.formulas[0]}$$`);
+    } else if (formulasList.length > 0) {
+      lines.push(`>\n> $$${formulasList[0]}$$`);
     }
+    const codeObj = analysis.codeContent || analysis.codeSnippet;
+    if (codeObj && codeObj.code) {
+      lines.push(`>\n\`\`\`${codeObj.language || 'text'}\n${codeObj.code}\n\`\`\``);
+    }
+  } else if (vRec.extractedText) {
+    lines.push(`> **Extracted Slide / Visual Text:** ${vRec.extractedText.slice(0, 400)}`);
   }
 
   if (vRec.uncertainties && vRec.uncertainties.length > 0) {

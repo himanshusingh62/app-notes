@@ -3,7 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const visualCacheManager = require('./visualCacheManager');
 
-const VISION_PROMPT_VERSION = 'v1.0.0';
+const VISION_PROMPT_VERSION = 'v1.1.0';
 const DEFAULT_CONCURRENCY = 1; // Sequential frame analysis to protect rate limits & laptop resources
 
 /**
@@ -126,13 +126,14 @@ function parseVisualAnalysisResponse(rawText) {
       uncertaintyNotes: parsed.uncertaintyNotes || null
     };
   } catch (err) {
-    // Heuristic fallback if JSON parsing fails
+    // Heuristic fallback if JSON parsing fails — never hallucinate visual content on generic errors
     const hasFormulas = cleanText.includes('$$') || cleanText.includes('\\sum') || cleanText.includes('\\frac');
-    const hasCode = cleanText.includes('class ') || cleanText.includes('public static') || cleanText.includes('def ');
+    const hasCode = /\b(?:class\s+[A-Za-z_]|def\s+[A-Za-z_]\w*\s*\(|public\s+static\s+)/.test(cleanText);
+    const looksLikeError = /^(?:error|failed|exception|timeout|unavailable)/i.test(cleanText);
 
     return {
-      hasEducationalVisual: true,
-      visualType: hasCode ? 'code' : (hasFormulas ? 'formula' : 'slide'),
+      hasEducationalVisual: !looksLikeError && (hasFormulas || hasCode),
+      visualType: hasCode ? 'code' : (hasFormulas ? 'formula' : 'other'),
       title: null,
       visualDescription: cleanText.slice(0, 300),
       extractedText: null,
@@ -584,8 +585,8 @@ async function analyzeVideoFramesMultimodal({
       promptVersion
     });
 
-    // Check disk cache first
-    const cached = getVisualAnalysisCache(baseCacheDir, safeVid, cacheKey);
+    // Check user-scoped disk cache first
+    const cached = getVisualAnalysisCache(baseCacheDir, safeVid, cacheKey, userId);
     if (cached) {
       cacheHits++;
       results.push({
@@ -615,9 +616,14 @@ async function analyzeVideoFramesMultimodal({
     }
 
     try {
-      // Resolve image file path
-      let frameAbsPath = path.resolve(frame.framePath.startsWith('cache/') ? path.join(baseCacheDir, '..', frame.framePath) : frame.framePath);
-      if (!fs.existsSync(frameAbsPath)) {
+      // Resolve image file path (prefer hydrated temp path before manifest relative framePath)
+      let frameAbsPath = '';
+      if (frame.path && fs.existsSync(frame.path)) {
+        frameAbsPath = frame.path;
+      } else if (frame.framePath) {
+        frameAbsPath = path.resolve(frame.framePath.startsWith('cache/') ? path.join(baseCacheDir, '..', frame.framePath) : frame.framePath);
+      }
+      if (!frameAbsPath || !fs.existsSync(frameAbsPath)) {
         // Fallback: check user-scoped or video-scoped frames directory
         const userScopedPath = path.join(baseCacheDir, 'frames', userId || '', safeVid, frame.filename);
         if (fs.existsSync(userScopedPath)) {
@@ -629,8 +635,8 @@ async function analyzeVideoFramesMultimodal({
           }
         }
       }
-      if (!fs.existsSync(frameAbsPath)) {
-        throw new Error(`Frame file not found on disk: ${frame.framePath}`);
+      if (!frameAbsPath || !fs.existsSync(frameAbsPath)) {
+        throw new Error(`Frame file not found on disk: ${frame.framePath || frame.filename}`);
       }
 
       const imageBuffer = fs.readFileSync(frameAbsPath);
@@ -663,6 +669,11 @@ async function analyzeVideoFramesMultimodal({
           confidence: analysis.confidence,
           stage: 'visual'
         });
+      }
+
+      const pacingMs = options.pacingMs !== undefined ? Number(options.pacingMs) : 1200;
+      if (pacingMs > 0 && i < synchronizedFrames.length - 1) {
+        await new Promise((r) => setTimeout(r, pacingMs));
       }
     } catch (err) {
       console.warn(`[VisualAnalyzer] Failed to analyze frame ${i + 1} (${frame.filename}):`, err.message);
@@ -799,7 +810,7 @@ function clearVisualCache(baseDir = path.resolve('backend/cache'), videoId, user
 // ============================================================================
 
 const VISUAL_ANALYSIS_SCHEMA_VERSION = 'v1.0.0';
-const VISUAL_PROMPT_VERSION = 'v2.0.0';
+const VISUAL_PROMPT_VERSION = 'v2.1.0';
 const VALID_VISUAL_TYPES = new Set([
   'graph',
   'tree',
@@ -893,15 +904,47 @@ Respond with a single valid, well-formed JSON object matching this schema:
 }
 
 /**
- * Sanitizes untrusted text extracted from images (strips HTML/script tags, bounds length).
+ * Sanitizes untrusted text extracted from images:
+ * Strips executable/HTML markup tags while preserving mathematical comparisons (< 10, a < b)
+ * and typed generics (ArrayList<Integer>, std::vector<int>).
  */
 function sanitizeExtractedText(str) {
   if (typeof str !== 'string') return '';
   return str
     .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
     .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, '')
-    .replace(/<[^>]+>/g, '')
+    .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, '')
+    .replace(/<\/?(?:script|style|iframe|object|embed|svg|img|div|span|p|br|hr|a|b|i|u|strong|em|ul|ol|li|table|tr|td|th|h[1-6]|form|input|button|body|html|head|meta|link)\b[^>]*>/gi, '')
     .slice(0, 10000);
+}
+
+/**
+ * Unifies Phase 9D frame analysis schema and Phase 10D-4 visual analysis schema
+ * so downstream synchronization and UI components can inspect consistent fields.
+ */
+function normalizeToUnifiedVisualSchema(analysis = {}) {
+  if (!analysis || typeof analysis !== 'object') return {};
+  const formulas = Array.isArray(analysis.formulas)
+    ? analysis.formulas
+    : (Array.isArray(analysis.detectedFormulas) ? analysis.detectedFormulas : []);
+  const codeContent = analysis.codeContent || analysis.codeSnippet || null;
+  const summary = analysis.summary || analysis.visualDescription || '';
+  const latexRepresentation = analysis.latexRepresentation || (formulas.length > 0 ? formulas.join(' \\\\\n') : null);
+  const uncertainties = Array.isArray(analysis.uncertainties)
+    ? analysis.uncertainties
+    : (analysis.uncertaintyNotes ? [analysis.uncertaintyNotes] : []);
+
+  return {
+    ...analysis,
+    summary,
+    visualDescription: analysis.visualDescription || summary,
+    formulas,
+    detectedFormulas: Array.isArray(analysis.detectedFormulas) ? analysis.detectedFormulas : formulas,
+    codeContent,
+    codeSnippet: analysis.codeSnippet || codeContent,
+    latexRepresentation,
+    uncertainties
+  };
 }
 
 /**
@@ -1416,6 +1459,7 @@ module.exports = {
   isVisionCapableModel,
   buildVisualAnalysisPrompt,
   parseVisualAnalysisResponse,
+  normalizeToUnifiedVisualSchema,
   synchronizeFramesWithTranscript,
   getVisualCacheDirPath,
   getVisualAnalysisCacheKey,

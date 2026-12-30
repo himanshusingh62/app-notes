@@ -257,7 +257,12 @@ export default function CompanionSlideUpload({
             )
             return
           }
-        } catch (_) {}
+        } catch (syncErr) {
+          setSuccessMessage(
+            `Uploaded ${result.totalSlides} slides, but automatic transcript alignment failed: ${syncErr?.message || 'try clicking Align Slides.'}`
+          )
+          return
+        }
       }
 
       setSuccessMessage(

@@ -640,6 +640,47 @@ export const getVideoFrameManifest = async (videoId) => {
 }
 
 /**
+ * Phase 9C/9D: Uploads an authorized local lecture video file for FFmpeg keyframe extraction
+ */
+export const extractFramesFromVideo = async (formData) => {
+  if (!(formData instanceof FormData)) {
+    throw new Error('Valid FormData with videoFile is required.')
+  }
+
+  const res = await fetchWithAuth(buildApiUrl('/api/frames/extract'), {
+    method: 'POST',
+    body: formData
+  })
+
+  const data = await res.json()
+  if (!res.ok || !data.success) {
+    throw new Error(data.message || `Frame extraction failed (${res.status})`)
+  }
+  return data.manifest
+}
+
+/**
+ * Phase 9D: Runs multimodal Vision OCR/formula/diagram analysis across extracted lecture frames
+ */
+export const analyzeVisualFrames = async (videoId, options = {}) => {
+  if (!videoId || typeof videoId !== 'string') {
+    throw new Error('Valid videoId is required for visual analysis.')
+  }
+
+  const res = await fetchWithAuth(buildApiUrl('/api/visual/analyze'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ videoId: videoId.trim(), options })
+  })
+
+  const data = await res.json()
+  if (!res.ok || !data.success) {
+    throw new Error(data.message || `Visual frame analysis failed (${res.status})`)
+  }
+  return data.manifest
+}
+
+/**
  * Phase 9E: Retrieves the visual analysis manifest for a video
  */
 export const getVideoVisualManifest = async (videoId) => {
@@ -776,11 +817,19 @@ export const syncSlidesWithTranscript = async (videoId, transcriptData) => {
   }
 
   const cleanVid = videoId.trim()
+  const payload = Array.isArray(transcriptData)
+    ? { transcriptSegments: transcriptData }
+    : typeof transcriptData === 'string'
+      ? { transcript: transcriptData }
+      : {
+          transcriptSegments: transcriptData?.transcriptSegments || transcriptData?.segments || [],
+          transcript: transcriptData?.transcript || transcriptData?.text || ''
+        }
 
   const res = await fetchWithAuth(buildApiUrl(`/api/slides/${encodeURIComponent(cleanVid)}/sync`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(transcriptData || {})
+    body: JSON.stringify(payload)
   })
 
   const data = await res.json()

@@ -393,6 +393,166 @@ function assertPromptBlocksIrrelevantCode(promptText, label) {
         global.fetch = origFetch
       }
     })
+
+    // Stage 1A Test Case 10: Passing English/chemical words ("rust", "swift", single passing "Java" analogy, "heap") do not falsely enable programming code
+    await test('10. Stage 1A: Passing "rust"/"swift"/"heap" or single non-CS analogy never enables programming code in Chemistry/General lectures', async () => {
+      const rustChem = chunkEngine.analyzeSourceSubjectProfile({
+        title: 'Electrochemistry and Corrosion',
+        text: 'Today in chemistry we study redox reactions, rusting of iron where rust (Fe2O3·xH2O) forms swiftly in moist air, enthalpy, and a heap of salt crystals. Unlike Java or software abstractions, corrosion is purely electrochemical.'
+      })
+      assert.strictEqual(rustChem.domain, 'chemistry')
+      assert.strictEqual(rustChem.allowProgrammingCode, false)
+
+      const generalEconomics = chunkEngine.analyzeSourceSubjectProfile({
+        title: 'Macroeconomics Lecture 2',
+        text: 'We examine inflation, fiscal multipliers, and a heap of market regulations with no coding taught.'
+      })
+      assert.strictEqual(generalEconomics.domain, 'general')
+      assert.strictEqual(generalEconomics.allowProgrammingCode, false)
+    })
+
+    // Stage 1A Test Case 11: Inventory extraction handles missing SECTION_NOTES, multi-line topics, and words containing "none"
+    await test('11. Stage 1A: extractInventoryFromSummary preserves "nonelectrolyte"/"nonequilibrium", parses multi-line topics, and strips leaked inventory', async () => {
+      const rawWithNoneWords = `=== INVENTORY ===
+[TOPICS]:
+- Nonelectrolyte Solutions
+- Nonequilibrium Thermodynamics
+[DEFINITIONS]:
+- Nonelectrolyte: A solute that does not dissociate into ions in water.
+- None: not applicable
+[FORMULAS]:
+- Nonequilibrium Flux = -D * (dC/dx)
+- None
+[EXAMPLES]:
+- Glucose in water (nonelectrolyte example)
+
+## Chapter 1: Solution Chemistry
+### Nonelectrolyte Solutions
+Glucose dissolves in water without ionizing into conductive electrolytes [Lecture Content].`
+
+      const parsed = chunkEngine.extractInventoryFromSummary(rawWithNoneWords)
+      assert.deepStrictEqual(parsed.topics, ['Nonelectrolyte Solutions', 'Nonequilibrium Thermodynamics'])
+      assert.strictEqual(parsed.definitions.length, 1)
+      assert.ok(parsed.definitions[0].startsWith('Nonelectrolyte:'))
+      assert.strictEqual(parsed.formulas.length, 1)
+      assert.ok(parsed.formulas[0].includes('Nonequilibrium Flux'))
+      assert.strictEqual(parsed.examples.length, 1)
+      assert.ok(!parsed.sectionNotes.includes('=== INVENTORY ==='), 'Leaked === INVENTORY === header must be stripped when SECTION_NOTES is omitted')
+      assert.ok(parsed.sectionNotes.startsWith('## Chapter 1: Solution Chemistry'))
+
+      // Verify coverage matching also preserves "Nonequilibrium Flux" formula and matches normalized topics cleanly
+      const coverage = chunkEngine.verifyTopicCoverage([parsed], `${parsed.sectionNotes}\n\n$$Nonequilibrium Flux = -D * (dC/dx)$$`)
+      assert.strictEqual(coverage.totalTopics, 2)
+      assert.strictEqual(coverage.totalFormulas, 1)
+      assert.ok(coverage.matchedTopics.some(t => t.topic === 'Nonelectrolyte Solutions'))
+    })
+
+    // Test Case 12: History lecture
+    await test('12. History lecture: classifies as history, guides timelines/causes/consequences, forbids code, preserves English & Hinglish', async () => {
+      const historyTranscript =
+        '[00:10] In Modern Indian History we trace the timeline from the 1857 Rebellion to the Non-Cooperation Movement and Civil Disobedience, analyzing colonial taxation causes and political consequences.'
+      const title = 'History: Chronology of India Independence Movement'
+
+      const profile = chunkEngine.analyzeSourceSubjectProfile({ title, text: historyTranscript })
+      assert.strictEqual(profile.domain, 'history')
+      assert.strictEqual(profile.allowProgrammingCode, false)
+
+      const enPrompt = buildSingleChunkMasterPrompt(historyTranscript, title, 'english', { subjectProfile: profile })
+      const hiPrompt = chunkEngine.buildMasterSynthesisPrompt(historyTranscript, title, 'hinglish', { subjectProfile: profile })
+      assertPromptBlocksIrrelevantCode(enPrompt, 'History English prompt')
+      assertPromptBlocksIrrelevantCode(hiPrompt, 'History Hinglish prompt')
+      assert.ok(/HISTORY SUBJECT PREFERENCES/i.test(enPrompt))
+      assert.ok(/timelines|causes|consequence/i.test(enPrompt))
+      assert.ok(/Roman-script Hinglish/i.test(hiPrompt))
+      assert.ok(/authoritative.*academic English/i.test(enPrompt))
+    })
+
+    // Test Case 13: Geography lecture
+    await test('13. Geography lecture: classifies as geography, guides maps/geographical processes/diagrams without forcing code', async () => {
+      const geoTranscript =
+        '[00:08] Today in Physical Geography we examine plate tectonics, continental drift, Himalayan lithosphere uplift, Indian monsoon wind precipitation, river basin erosion, and alluvial delta landforms along latitude bands.'
+      const title = 'Geography: Plate Tectonics, Monsoon & Landforms'
+
+      const profile = chunkEngine.analyzeSourceSubjectProfile({ title, text: geoTranscript })
+      assert.strictEqual(profile.domain, 'geography')
+      assert.strictEqual(profile.allowProgrammingCode, false)
+
+      const prompt = chunkEngine.buildChunkExtractionPrompt(geoTranscript, 0, 1, '', 'english', title, { subjectProfile: profile })
+      assertPromptBlocksIrrelevantCode(prompt, 'Geography prompt')
+      assert.ok(/GEOGRAPHY SUBJECT PREFERENCES/i.test(prompt))
+      assert.ok(/spatial patterns\/map|geographical processes|landforms/i.test(prompt))
+      assert.ok(/NEVER force.*diagram.*graph.*table/i.test(prompt))
+    })
+
+    // Test Case 14: Mixed-subject lectures (Biochemistry, Computational Physics, Historical Geography)
+    await test('14. Mixed-subject lectures support multiple detected domains without forcing a single-subject template', async () => {
+      // 14a: Chemistry + Biology (no programming)
+      const biochem = chunkEngine.analyzeSourceSubjectProfile({
+        title: 'Biochemistry: Enzymes and Cellular Respiration',
+        text: 'We study amino acid peptide covalent bonds, enzyme catalysis, glycolysis, Krebs cycle ATP synthesis inside mitochondria, and chloroplast photosynthesis.'
+      })
+      assert.strictEqual(biochem.isMixedSubject, true)
+      assert.ok(biochem.detectedDomains.includes('chemistry') && biochem.detectedDomains.includes('biology'))
+      assert.strictEqual(biochem.allowProgrammingCode, false)
+
+      const biochemPrompt = buildSingleChunkMasterPrompt('...', 'Biochemistry', 'english', { subjectProfile: biochem })
+      assert.ok(/MIXED-SUBJECT LECTURE GUIDANCE/i.test(biochemPrompt))
+      assert.ok(/CHEMISTRY SUBJECT PREFERENCES/i.test(biochemPrompt))
+      assert.ok(/BIOLOGY SUBJECT PREFERENCES/i.test(biochemPrompt))
+      assert.ok(/Do NOT force a single-subject template/i.test(biochemPrompt))
+
+      // 14b: Physics + Python coding (explicit Python syntax taught)
+      const compPhys = chunkEngine.analyzeSourceSubjectProfile({
+        title: 'Computational Physics with Python',
+        text: 'Using Newton law of gravitation and electrostatics Coulomb equations, we write def simulate_orbit(x, v): in Python to numerically integrate velocity and plot trajectories.'
+      })
+      assert.strictEqual(compPhys.isMixedSubject, true)
+      assert.ok(compPhys.detectedDomains.includes('physics') && compPhys.detectedDomains.includes('computer_science'))
+      assert.strictEqual(compPhys.allowProgrammingCode, true)
+
+      const compPhysPrompt = chunkEngine.buildMasterSynthesisPrompt('...', 'Computational Physics', 'english', { subjectProfile: compPhys })
+      assert.ok(/MIXED-SUBJECT LECTURE GUIDANCE/i.test(compPhysPrompt))
+      assert.ok(/PHYSICS SUBJECT PREFERENCES/i.test(compPhysPrompt))
+      assert.ok(/COMPUTER SCIENCE \/ PROGRAMMING PREFERENCES/i.test(compPhysPrompt))
+
+      // 14c: History + Geography (no programming)
+      const histGeo = chunkEngine.analyzeSourceSubjectProfile({
+        title: 'Historical Geography of Monsoon Trade Empires',
+        text: 'Across the 15th century, Indian monsoon wind systems, ocean currents, coastline topography, colonial empires, treaties, and trade battles shaped historical timelines.'
+      })
+      assert.strictEqual(histGeo.isMixedSubject, true)
+      assert.ok(histGeo.detectedDomains.includes('history') && histGeo.detectedDomains.includes('geography'))
+      assert.strictEqual(histGeo.allowProgrammingCode, false)
+    })
+
+    // Test Case 15: Cross-subject contamination check across all non-programming subjects + non-forcing prompt checks
+    await test('15. Cross-subject contamination audit catches leaked programming languages across all 6 non-CS subjects', async () => {
+      const nonCsSamples = [
+        { title: 'Organic Chemistry: Isomers', text: 'Chemistry carboxylic acid ester IUPAC isomer enthalpy' },
+        { title: 'Physics: Ray Optics', text: 'Physics refraction Snell law diffraction capacitance' },
+        { title: 'Mathematics: Matrices', text: 'Mathematics eigenvalues determinant Gaussian elimination' },
+        { title: 'Biology: Genetics', text: 'Biology chromosome allele Mendelian genetics mitosis' },
+        { title: 'World History: Renaissance', text: 'History Renaissance treaty revolution empire timeline' },
+        { title: 'Geography: Climate & Soils', text: 'Geography atmosphere precipitation soil profile erosion' }
+      ]
+
+      const leakedCode = `# Notes\n\`\`\`rust\nfn main() { println!("leaked"); }\n\`\`\`\n\`\`\`sql\nSELECT * FROM users;\n\`\`\``
+      for (const sample of nonCsSamples) {
+        const prof = chunkEngine.analyzeSourceSubjectProfile(sample)
+        assert.strictEqual(prof.allowProgrammingCode, false, `${sample.title} must disallow code`)
+        const audit = chunkEngine.auditLectureNotesCompleteness(leakedCode, [], { subjectProfile: prof })
+        assert.ok(
+          audit.warnings.some((w) => w.type === 'IRRELEVANT_PROGRAMMING_CODE' && w.language === 'rust') &&
+          audit.warnings.some((w) => w.type === 'IRRELEVANT_PROGRAMMING_CODE' && w.language === 'sql'),
+          `${sample.title} audit must detect leaked Rust/SQL code`
+        )
+
+        const single = buildSingleChunkMasterPrompt(sample.text, sample.title, 'hinglish', { subjectProfile: prof })
+        assert.ok(/visual evidence/i.test(single), 'Prompt must ground in transcript & visual evidence')
+        assert.ok(/ONLY where relevant|ONLY when/i.test(single), 'Prompt must never force diagrams/code/tables')
+        assert.ok(/HINGLISH/i.test(single), 'Selected Hinglish output language must be preserved')
+      }
+    })
   } finally {
     auth.resetSupabaseClient()
     server.close()
