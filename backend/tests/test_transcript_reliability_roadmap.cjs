@@ -527,16 +527,26 @@ function buildMultipartSubtitle(fieldName, filename, contentBuffer, extraFields 
       assert.ok(backendJsSrc.includes('export const savePersistentTranscript'), 'Exports savePersistentTranscript helper')
 
       for (const expectedText of [
-        'Loaded from Persistent Cache',
-        'Transcript Fetched & Saved',
-        'YouTube Rate-Limited Request (HTTP 429)',
-        'Captions Unavailable',
+        'Transcript Ready',
+        'Transcript Loaded',
+        'Subtitle Uploaded',
         'Invalid Subtitle File',
-        'Manual Transcript Required',
+        'Manual Transcript Needed',
         'Upload .srt/.vtt/.txt',
-        'Fetched (Not Saved to Persistent Cache)'
+        'Processing transcript...',
+        'Open the YouTube video.',
+        'Expand the video description if needed.',
+        'Show transcript',
+        'Copy the transcript text and paste it into App Notes.',
+        'You can also get the transcript using a third-party transcript website and paste it here.'
       ]) {
         assert.ok(ytSrc.includes(expectedText), `Missing UI state/message: ${expectedText}`)
+      }
+
+      for (const removedJargon of ['HTTP 429', 'HTTP 403', 'HTTP 502', 'persistent cache', 'Gemini Direct Video is temporarily disabled' /* only in mode selector tooltip, never transcript error */]) {
+        if (removedJargon !== 'Gemini Direct Video is temporarily disabled') {
+          assert.ok(!ytSrc.includes(removedJargon), `Verbose technical detail should be removed from YouTubeNotes UI: ${removedJargon}`)
+        }
       }
     })
   } finally {

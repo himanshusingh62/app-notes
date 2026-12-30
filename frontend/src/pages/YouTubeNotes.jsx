@@ -82,6 +82,7 @@ export function YouTubeNotes() {
   const [savingTranscript, setSavingTranscript] = useState(false)
   const [uploadingSubtitle, setUploadingSubtitle] = useState(false)
   const [transcriptStatus, setTranscriptStatus] = useState(null)
+  const [transcriptElapsedSeconds, setTranscriptElapsedSeconds] = useState(0)
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
@@ -392,7 +393,7 @@ export function YouTubeNotes() {
         setTranscriptSegments(cached.segments || [])
         setTranscriptStatus({
           type: 'cached',
-          message: 'Transcript loaded from persistent cache (ready for English & Hinglish notes).'
+          message: 'Saved transcript loaded and ready.'
         })
       }
 
@@ -494,7 +495,7 @@ export function YouTubeNotes() {
       if (!data?.transcript || !data.transcript.trim()) {
         setTranscriptStatus({
           type: 'captions_unavailable',
-          message: 'Captions are unavailable for this video. Upload a .srt, .vtt, or .txt file or paste the transcript manually below.'
+          message: 'Captions are unavailable for this video. Paste the transcript below or upload a .srt/.vtt/.txt file.'
         })
         setActiveTab('transcript')
         return
@@ -506,21 +507,19 @@ export function YouTubeNotes() {
       if (data.cached) {
         setTranscriptStatus({
           type: 'cached',
-          message: 'Transcript loaded from persistent cache.'
+          message: 'Saved transcript loaded and ready.'
         })
-        setSuccessMsg('Transcript loaded from cache!')
+        setSuccessMsg('Transcript ready!')
       } else if (data.persisted) {
         setTranscriptStatus({
           type: 'fetched_saved',
-          message: 'Transcript successfully fetched and saved to persistent storage.'
+          message: 'Transcript fetched and saved.'
         })
-        setSuccessMsg('Transcript successfully fetched and saved!')
+        setSuccessMsg('Transcript fetched and saved!')
       } else {
         setTranscriptStatus({
           type: 'fetched_unsaved',
-          message:
-            data.storageWarning ||
-            'Transcript fetched from YouTube, but persistent storage save did not complete. Click "Save Transcript" to retry.'
+          message: 'Transcript loaded. Click "Save Transcript" to keep a copy.'
         })
       }
 
@@ -539,7 +538,7 @@ export function YouTubeNotes() {
             setTranscriptSegments(cachedFallback.segments || [])
             setTranscriptStatus({
               type: 'cached',
-              message: 'Automatic YouTube fetch was blocked, so your previously saved cached transcript was restored.'
+              message: 'Restored your previously saved transcript.'
             })
             setActiveTab('transcript')
             return
@@ -554,27 +553,27 @@ export function YouTubeNotes() {
 
       if (code === 'YOUTUBE_RATE_LIMITED' || status === 429) {
         const msg =
-          `YouTube temporarily rate-limited automated caption requests from our cloud server (HTTP 429). Upload a .srt/.vtt/.txt subtitle file, paste the transcript below, or switch to Gemini Direct Video.${preservedNotice}`
+          `Automatic transcript requests are temporarily unavailable. Paste the transcript below or upload a .srt/.vtt/.txt file.${preservedNotice}`
         setTranscriptStatus({ type: 'rate_limited', message: msg })
         setError(msg)
       } else if (code === 'YOUTUBE_OFFICIAL_API_UNAUTHORIZED' || status === 403) {
         const msg =
-          `YouTube Data API caption downloads are restricted to video owners (HTTP 403). Upload a .srt/.vtt/.txt file, paste the transcript below, or use Gemini Direct Video.${preservedNotice}`
+          `Automatic caption access is unavailable for this video. Paste the transcript below or upload a .srt/.vtt/.txt file.${preservedNotice}`
         setTranscriptStatus({ type: 'official_api_restricted', message: msg })
         setError(msg)
       } else if (code === 'TRANSCRIPT_NETWORK_ERROR' || status === 502) {
         const msg =
-          `${err?.message || 'Network timeout or upstream connection error while contacting YouTube.'}${preservedNotice}`
+          `Could not reach YouTube right now. Paste the transcript below or upload a .srt/.vtt/.txt file.${preservedNotice}`
         setTranscriptStatus({ type: 'network_error', message: msg })
         setError(msg)
       } else if (code === 'TRANSCRIPT_DISABLED' || code === 'TRANSCRIPT_NOT_AVAILABLE' || status === 404) {
         const msg =
-          `Captions are disabled or unavailable for this video. Upload a .srt/.vtt/.txt subtitle file, paste the transcript below, or try Gemini Direct Video.${preservedNotice}`
+          `Captions are unavailable for this video. Paste the transcript below or upload a .srt/.vtt/.txt file.${preservedNotice}`
         setTranscriptStatus({ type: 'captions_unavailable', message: msg })
         setError(msg)
       } else {
         const msg =
-          `${err?.message || 'Manual transcript required. Upload a .srt/.vtt/.txt subtitle file or paste the transcript manually below.'}${preservedNotice}`
+          `Automatic transcript fetch failed. Paste the transcript below or upload a .srt/.vtt/.txt file.${preservedNotice}`
         setTranscriptStatus({ type: 'manual_required', message: msg })
         setError(msg)
       }
@@ -642,15 +641,15 @@ export function YouTubeNotes() {
         setTranscriptStatus({
           type: 'uploaded',
           filename: data.filename || fileName,
-          message: `Subtitle file "${data.filename || fileName}" parsed and saved to persistent storage (${data.hasTimestamps ? 'timestamps preserved' : 'plain text'}).`
+          message: `"${data.filename || fileName}" uploaded and ready.`
         })
-        setSuccessMsg(`Subtitle file (${data.filename || fileName}) uploaded and saved!`)
+        setSuccessMsg(`Subtitle file (${data.filename || fileName}) uploaded!`)
       } else {
         setTranscriptStatus({
           type: 'save_error',
-          message: 'Subtitle file parsed, but persistent storage save could not be verified.'
+          message: 'Subtitle file could not be saved. Please try again.'
         })
-        setError('Subtitle file could not be verified in persistent storage.')
+        setError('Subtitle file could not be saved. Please try again.')
       }
 
       setActiveTab('transcript')
@@ -1388,9 +1387,7 @@ export function YouTubeNotes() {
 
       setTranscriptStatus({
         type: 'saved',
-        message: activeVid
-          ? 'Transcript saved to persistent storage and your study library.'
-          : 'Transcript saved to your study library.'
+        message: 'Transcript saved to your library.'
       })
       setSuccessMsg('Transcript saved to your library!')
     } catch (err) {
@@ -1404,6 +1401,27 @@ export function YouTubeNotes() {
     } finally {
       setSavingTranscript(false)
     }
+  }
+
+  const isTranscriptBusy = (loading && !progress.active) || uploadingSubtitle || savingTranscript
+
+  useEffect(() => {
+    if (!isTranscriptBusy) {
+      setTranscriptElapsedSeconds(0)
+      return
+    }
+    const startedAt = Date.now()
+    setTranscriptElapsedSeconds(0)
+    const timerId = setInterval(() => {
+      setTranscriptElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000))
+    }, 1000)
+    return () => clearInterval(timerId)
+  }, [isTranscriptBusy])
+
+  const formatTranscriptElapsed = (totalSec) => {
+    const mins = Math.floor(totalSec / 60)
+    const secs = totalSec % 60
+    return `${mins}:${String(secs).padStart(2, '0')}`
   }
 
   const currentStageConfig = STAGE_CONFIG[progress.stage] || STAGE_CONFIG.connected
@@ -2330,8 +2348,17 @@ export function YouTubeNotes() {
                 </div>
               </div>
 
-              {/* Honest Transcript Status & Fallback Guidance Banner */}
-              {transcriptStatus && (
+              {/* Simple elapsed timer shown during active transcript processing */}
+              {isTranscriptBusy ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex items-center gap-2 px-3 py-2 rounded-lg bg-indigo-50 border border-indigo-200 text-xs font-medium text-indigo-800"
+                >
+                  <Clock className="w-3.5 h-3.5 text-indigo-600 animate-pulse shrink-0" />
+                  <span>Processing transcript... {formatTranscriptElapsed(transcriptElapsedSeconds)}</span>
+                </div>
+              ) : transcriptStatus && (
                 <div
                   role="status"
                   className={`flex items-start gap-2.5 p-3 rounded-lg border text-xs leading-relaxed ${
@@ -2361,18 +2388,19 @@ export function YouTubeNotes() {
                   <div className="space-y-2 flex-1">
                     <div className="space-y-0.5">
                       <span className="font-semibold block">
-                        {transcriptStatus.type === 'cached' && 'Loaded from Persistent Cache'}
-                        {transcriptStatus.type === 'fetched_saved' && 'Transcript Fetched & Saved'}
-                        {transcriptStatus.type === 'fetched_unsaved' && 'Fetched (Not Saved to Persistent Cache)'}
-                        {transcriptStatus.type === 'uploaded' && 'Subtitle File Uploaded & Saved'}
+                        {transcriptStatus.type === 'cached' && 'Transcript Ready'}
+                        {transcriptStatus.type === 'fetched_saved' && 'Transcript Ready'}
+                        {transcriptStatus.type === 'fetched_unsaved' && 'Transcript Loaded'}
+                        {transcriptStatus.type === 'uploaded' && 'Subtitle Uploaded'}
                         {transcriptStatus.type === 'saved' && 'Transcript Saved'}
-                        {transcriptStatus.type === 'rate_limited' && 'YouTube Rate-Limited Request (HTTP 429)'}
-                        {transcriptStatus.type === 'official_api_restricted' && 'YouTube Data API Permission Restricted (HTTP 403)'}
-                        {transcriptStatus.type === 'network_error' && 'YouTube Connection / Timeout Error (HTTP 502)'}
-                        {transcriptStatus.type === 'captions_unavailable' && 'Captions Unavailable'}
+                        {(transcriptStatus.type === 'rate_limited' ||
+                          transcriptStatus.type === 'official_api_restricted' ||
+                          transcriptStatus.type === 'network_error' ||
+                          transcriptStatus.type === 'captions_unavailable' ||
+                          transcriptStatus.type === 'manual_required') &&
+                          'Manual Transcript Needed'}
                         {transcriptStatus.type === 'invalid_file' && 'Invalid Subtitle File'}
-                        {transcriptStatus.type === 'manual_required' && 'Manual Transcript Required'}
-                        {transcriptStatus.type === 'save_error' && 'Transcript Save Failed'}
+                        {transcriptStatus.type === 'save_error' && 'Save Failed'}
                       </span>
                       <span>{transcriptStatus.message}</span>
                     </div>
@@ -2397,10 +2425,19 @@ export function YouTubeNotes() {
                 </div>
               )}
 
-              {/* Quick Compliant Manual Copy Tip */}
-              <p className="text-[11px] text-slate-500 leading-relaxed">
-                Tip: On YouTube, open the lecture description (<strong className="text-slate-700">...more</strong>) → <strong className="text-slate-700">Show transcript</strong> → copy &amp; paste below, or upload a <code className="font-mono text-slate-700">.srt/.vtt/.txt</code> file.
-              </p>
+              {/* Minimal User-Friendly Manual Copy Instructions */}
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-1.5 text-xs text-slate-700">
+                <p className="font-semibold text-slate-800">How to copy a YouTube transcript:</p>
+                <ol className="list-decimal pl-4 space-y-0.5 text-[11px] sm:text-xs text-slate-600">
+                  <li>Open the YouTube video.</li>
+                  <li>Expand the video description if needed.</li>
+                  <li>Select &ldquo;Show transcript&rdquo; where available.</li>
+                  <li>Copy the transcript text and paste it into App Notes.</li>
+                </ol>
+                <p className="text-[11px] text-slate-500 pt-0.5">
+                  You can also get the transcript using a third-party transcript website and paste it here.
+                </p>
+              </div>
 
               {/* Transcript Textarea */}
               <textarea
@@ -2416,11 +2453,11 @@ export function YouTubeNotes() {
                   if (transcriptStatus?.type === 'cached' || transcriptStatus?.type === 'fetched_saved' || transcriptStatus?.type === 'saved' || transcriptStatus?.type === 'uploaded') {
                     setTranscriptStatus({
                       type: 'manual_required',
-                      message: 'Transcript edited locally. Click "Save Transcript" to save your changes to persistent storage.'
+                      message: 'Edited locally. Click "Save Transcript" when you want to save your changes.'
                     })
                   }
                 }}
-                placeholder="Fetch automatic transcript, upload a .srt / .vtt / .txt subtitle file, or paste lecture transcript text here..."
+                placeholder="Paste transcript text here, or use Fetch Auto Transcript / Upload .srt/.vtt/.txt above..."
                 rows={14}
                 className="w-full bg-slate-50 hover:bg-white focus:bg-white border border-slate-300 focus:border-indigo-600 focus:ring-2 focus:ring-indigo-100 rounded-lg p-3 text-xs sm:text-sm font-sans text-slate-800 placeholder:text-slate-400 outline-none transition-all resize-y leading-relaxed"
               />
